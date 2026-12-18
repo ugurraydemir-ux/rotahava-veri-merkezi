@@ -1,0 +1,25 @@
+# RotaHava Veri Merkezi — Cloudflare Worker ayarları
+# Gizli bilgiler (GITHUB_TOKEN, HMAC_SECRET) bu dosyaya YAZILMAZ;
+# `npx wrangler secret put ...` komutuyla Cloudflare'e kaydedilir. Bkz. KURULUM.md
+name = "rotahava-veri-merkezi"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+# KVKK: istek günlükleri (IP vb.) Cloudflare tarafında saklanmasın.
+[observability]
+enabled = false
+
+[vars]
+# Gönderi PR'ları, silme talepleri ve bildirimler GİZLİ onay deposunda açılır.
+ONAY_REPO = "ugurraydemir-ux/rotahava-veri-merkezi-onay"
+# Açık yayın deposu: Worker buraya yazmaz, yalnızca silme taramasında okur.
+YAYIN_REPO = "ugurraydemir-ux/rotahava-veri-merkezi"
+GITHUB_BRANCH = "main"
+YAYIN_URL = "https://ugurraydemir-ux.github.io/rotahava-veri-merkezi/index.json"
+
+# Hız sınırı sayaçları (24 saat ömürlü). id değerini
+# `npx wrangler kv namespace create RATE` komutunun çıktısından alın.
+[[kv_namespaces]]
+binding = "RATE"
+id = "4dc4515b9a0c4177ad5a3201acd0cf2a"

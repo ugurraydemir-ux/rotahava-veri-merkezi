@@ -1,0 +1,54 @@
+# main dalına her birleştirmede (merge = onay) kayıtları doğrular,
+# dist/index.json + dist/foto/ üretir ve GitHub Pages'e yayınlar.
+name: Yayın
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  derle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Kayıtları doğrula
+        run: node scripts/dogrula.mjs .
+
+      - name: Kişisel veri alanı taraması (cihaz_anahtari, ip, email ...)
+        run: |
+          if grep -rniE --include='*.json' '"(cihaz_anahtari|cihaz|ip|ip_adresi|email|e_mail|e_posta|eposta|telefon|phone)"[[:space:]]*:' kayitlar/; then
+            echo "::error::Kayıtlarda yasak alan bulundu; yayın durduruldu."
+            exit 1
+          fi
+
+      - name: index.json ve fotoğrafları hazırla
+        run: node scripts/indeks.mjs . dist
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist
+
+  yayinla:
+    needs: derle
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.dagitim.outputs.page_url }}
+    steps:
+      - id: dagitim
+        uses: actions/deploy-pages@v4
