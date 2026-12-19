@@ -18,7 +18,30 @@ export function gonderiBasligi(k) {
   return `Koy kaydı: ${k.koy_adi ?? `${k.lat.toFixed(5)}, ${k.lon.toFixed(5)}`}`;
 }
 
-export function gonderiGovdesi({ kayit, kayitYolu, depo, commitSha }) {
+const GORSEL_NEDEN_AD = {
+  alakasiz: "deniz/kıyı ile ilgisiz olabilir",
+};
+
+function denetimBolumu(denetim, model) {
+  if (!denetim) return "";
+  const satir = (s) =>
+    s.hata ? "⚠️ denetlenemedi (hata / zaman aşımı)"
+      : s.sonuc.uygun ? "✅ uygun"
+      : `⚠️ ${GORSEL_NEDEN_AD[s.sonuc.neden] || s.sonuc.neden}`;
+  const fotolar = denetim.fotolar.map((f, i) => `- Foto ${i + 1}: ${satir(f)}`).join("\n") || "- Fotoğraf yok";
+  const metin = denetim.metin ? `- Koy adı / notlar: ${satir(denetim.metin)}` : "- Koy adı / notlar: (boş)";
+  const karar = denetim.karar === "otomatik"
+    ? "**Sonuç: temiz.** Bu PR, otomatik kontrol de yeşilse **2 dakika sonra kendiliğinden onaylanır** (etiket: `otomatik-onay`). Durdurmak için PR'ı kapatın veya `otomatik-onay` etiketini kaldırın."
+    : "**Sonuç: elle kontrol gerekli** (etiket: `elle-kontrol`). Otomatik denetim emin olamadı; lütfen inceleyip Merge veya Close yapın.";
+  return `### Otomatik içerik denetimi (${model})
+${fotolar}
+${metin}
+
+${karar}
+`;
+}
+
+export function gonderiGovdesi({ kayit, kayitYolu, depo, commitSha, denetim, model }) {
   const harita = `https://www.openstreetmap.org/?mlat=${kayit.lat}&mlon=${kayit.lon}#map=15/${kayit.lat}/${kayit.lon}`;
   const fotolar = kayit.fotolar.length
     ? kayit.fotolar
@@ -46,6 +69,7 @@ ${kodBlogu(kayit.notlar)}
 ### Fotoğraflar
 ${fotolar}
 
+${denetimBolumu(denetim, model)}
 ### Moderatör kontrol listesi
 - [ ] Fotoğraflarda **insan / yüz** görünmüyor
 - [ ] **Araç plakası, tekne adı veya tekne numarası** okunmuyor
@@ -76,7 +100,8 @@ export function silmeGovdesi({ uyeKodu, kayitlar, silinenDosyalar, yalnizYayinda
   return `## Silme talebi — Üye #${uyeKodu.slice(0, 6)}
 
 Bu üye uygulama üzerinden **tüm kayıtlarının silinmesini** istedi (KVKK md. 11).
-Talebi **en geç 30 gün içinde** sonuçlandırın (KVKK md. 13) — en iyisi hemen onaylayın.
+Otomatik kontrol yeşilse bu talep **2 dakika sonra kendiliğinden onaylanır** (KVKK md. 11, 13).
+Durdurmak için PR'ı kapatın (yalnızca yanlış eşleşme şüphesi varsa).
 
 ### Silinecek kayıtlar (${kayitlar.length})
 ${liste}

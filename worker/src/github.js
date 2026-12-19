@@ -88,6 +88,14 @@ export class GitHub {
     return this.istek(`issues/${no}/labels`, { yontem: "POST", govde: { labels: etiketler } });
   }
 
+  prYorumlari(no) {
+    return this.istek(`issues/${no}/comments?per_page=100`);
+  }
+
+  prBirlestir(no, sha) {
+    return this.istek(`pulls/${no}/merge`, { yontem: "PUT", govde: { merge_method: "squash", sha } });
+  }
+
   acikPrler() {
     return this.istek("pulls?state=open&per_page=100");
   }

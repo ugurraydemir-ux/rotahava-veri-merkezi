@@ -23,3 +23,12 @@ YAYIN_URL = "https://ugurraydemir-ux.github.io/rotahava-veri-merkezi/index.json"
 [[kv_namespaces]]
 binding = "RATE"
 id = "4dc4515b9a0c4177ad5a3201acd0cf2a"
+
+# Otomatik görsel/metin denetimi (Workers AI, ücretsiz kota: günde 10.000 neuron).
+# Model: @cf/meta/llama-4-scout-17b-16e-instruct (src/moderasyon.js)
+[ai]
+binding = "AI"
+
+# Her dakika: 2 dakikayı dolduran temiz gönderileri ve silme taleplerini birleştirir.
+[triggers]
+crons = ["* * * * *"]

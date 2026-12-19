@@ -122,6 +122,13 @@ export function sahteGitHub(durum = {}) {
     if (anahtar === "POST pulls") return yanit({ number: 42 }, 201);
     if (/^POST issues\/\d+\/labels$/.test(anahtar)) return yanit([]);
     if (/^POST issues\/\d+\/comments$/.test(anahtar)) return yanit({}, 201);
+    const yorum = /^GET issues\/(\d+)\/comments$/.exec(anahtar);
+    if (yorum) return yanit(durum.yorumlar?.[yorum[1]] || []);
+    const birlestir = /^PUT pulls\/(\d+)\/merge$/.exec(anahtar);
+    if (birlestir) {
+      const h = durum.birlesmeHatasi?.[birlestir[1]];
+      return h ? yanit({ message: "olmadı" }, h) : yanit({ merged: true });
+    }
     if (anahtar === "POST issues") return yanit({ number: 5 }, 201);
     if (anahtar === "GET pulls") return yanit(durum.prler || []);
     if (/^PATCH pulls\/\d+$/.test(anahtar)) return yanit({});
@@ -135,8 +142,28 @@ export function sahteGitHub(durum = {}) {
   return { fetchFn, cagrilar };
 }
 
+/**
+ * Sahte Workers AI. gorsel / metin: sabit yanıt, fonksiyon veya Error (fırlatılır).
+ * Varsayılan: her şey uygun.
+ */
+export function sahteAI({ gorsel = '{"uygun": true, "neden": "yok"}', metin = '{"uygun": true, "neden": "yok"}' } = {}) {
+  const cagrilar = [];
+  return {
+    cagrilar,
+    async run(model, girdi) {
+      const gorselMi = Array.isArray(girdi.messages.at(-1).content);
+      cagrilar.push({ model, gorselMi, girdi });
+      let c = gorselMi ? gorsel : metin;
+      if (typeof c === "function") c = c(girdi);
+      if (c instanceof Error) throw c;
+      return { response: c };
+    },
+  };
+}
+
 export function ortam(kv = sahteKV(), ek = {}) {
   return {
+    AI: sahteAI(),
     GITHUB_TOKEN: "test-token",
     HMAC_SECRET: GIZLI,
     ONAY_REPO: ONAY_DEPO,

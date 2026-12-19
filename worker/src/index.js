@@ -4,11 +4,14 @@
 import { koyKaydiDogrula, silDogrula, bildirDogrula, IstekHatasi } from "./dogrulama.js";
 import { uyeKodu, ipOzeti, gunDamgasi, tarihDamgasi, kayitIdUret, geceYarisinaSaniye } from "./kimlik.js";
 import { GitHub } from "./github.js";
+import { gonderiDenetle, MODEL } from "./moderasyon.js";
 import { kayitDosyasiOlustur, kayitYolu, uyeEtiketi } from "../../scripts/lib/kayit.js";
 import {
   gonderiBasligi, gonderiGovdesi, silmeGovdesi, bildirimBasligi, bildirimGovdesi, uyeIsareti,
 } from "./pr-govde.js";
-import { MAX_GOVDE_BAYT, SINIR, ETIKET } from "../../scripts/lib/sabitler.js";
+import {
+  MAX_GOVDE_BAYT, SINIR, ETIKET, OTOMATIK_ONAY_BEKLEME_MS, CRON_MAX_BIRLESTIRME,
+} from "../../scripts/lib/sabitler.js";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -23,7 +26,7 @@ function json(veri, durum = 200, ek = {}) {
     headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...CORS, ...ek },
   });
 }
-const hataYaniti = (durum, mesaj, ek) => json({ hata: mesaj }, durum, ek);
+const hataYaniti = (durum, mesaj, ek, ekVeri) => json({ hata: mesaj, ...ekVeri }, durum, ek);
 
 async function govdeOku(istek) {
   const beyan = Number(istek.headers.get("Content-Length") || 0);
@@ -76,6 +79,13 @@ async function koyKaydi(istek, env) {
     [`u:${kod}:${gun}`, SINIR.uyeGunluk],
   ]);
 
+  // Otomatik içerik denetimi. Uygunsuzsa hiçbir şey saklanmaz, PR açılmaz.
+  const denetim = await gonderiDenetle(env.AI, { fotolar, metinler: [veri.koy_adi, veri.notlar] });
+  if (denetim.karar === "ret-gorsel")
+    throw new IstekHatasi(422, "Uygunsuz görsel reddedildi", undefined, { kod: "uygunsuz_gorsel", neden: denetim.neden });
+  if (denetim.karar === "ret-metin")
+    throw new IstekHatasi(422, "Uygunsuz metin reddedildi", undefined, { kod: "uygunsuz_metin", neden: denetim.neden });
+
   const id = kayitIdUret();
   const kayit = kayitDosyasiOlustur(veri, {
     id, uyeKodu: kod, olusturma: tarihDamgasi(), fotoTurleri: fotolar.map((f) => f.tur),
@@ -95,9 +105,9 @@ async function koyKaydi(istek, env) {
     baslik,
     dal,
     taban: anaDal(env),
-    govde: gonderiGovdesi({ kayit, kayitYolu: yol, depo: env.ONAY_REPO, commitSha }),
+    govde: gonderiGovdesi({ kayit, kayitYolu: yol, depo: env.ONAY_REPO, commitSha, denetim, model: MODEL }),
   });
-  await gh.etiketEkle(pr.number, [ETIKET.onay]);
+  await gh.etiketEkle(pr.number, [ETIKET.onay, denetim.karar === "otomatik" ? ETIKET.otomatik : ETIKET.elle]);
   return json({ kayit_id: id, durum: "onay-bekliyor" }, 202);
 }
 
@@ -227,6 +237,54 @@ async function bildir(istek, env) {
   return json({ durum: "alindi" }, 202);
 }
 
+// ---------- Cron: 2 dakikayı dolduran temiz PR'ları birleştir ----------
+const kontrolIsareti = (sha, sonuc) => `<!-- kontrol:${sha} sonuc:${sonuc} -->`;
+
+/**
+ * "otomatik-onay" veya "silme-talebi" etiketli, en az 2 dakikalık, "elle-kontrol" etiketi olmayan
+ * ve pr-kontrol iş akışı mevcut commit için başarılı olan PR'ları squash ile birleştirir.
+ * Alt istek: 1 (liste) + PR başına en fazla 3 → en fazla 31.
+ */
+export async function otomatikBirlestir(env, simdi = Date.now()) {
+  const gh = onayGH(env);
+  const prler = await gh.acikPrler();
+  const adaylar = prler
+    .filter((p) => {
+      const etiketler = (p.labels || []).map((l) => l.name);
+      if (etiketler.includes(ETIKET.elle) || p.draft) return false;
+      if (!etiketler.includes(ETIKET.otomatik) && !etiketler.includes(ETIKET.silme)) return false;
+      if (p.head?.repo?.full_name !== env.ONAY_REPO) return false;
+      if (!/^(gonderi|silme)\//.test(p.head.ref)) return false;
+      return simdi - Date.parse(p.created_at) >= OTOMATIK_ONAY_BEKLEME_MS;
+    })
+    .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+    .slice(0, CRON_MAX_BIRLESTIRME);
+
+  const sonuc = { birlestirilen: [], bekleyen: [] };
+  for (const p of adaylar) {
+    const yorumlar = await gh.prYorumlari(p.number);
+    const son = [...yorumlar]
+      .reverse()
+      .find((y) => y.user?.login === "github-actions[bot]" && (y.body || "").includes(`<!-- kontrol:${p.head.sha} `));
+    if (!son || !son.body.includes(kontrolIsareti(p.head.sha, "basarili"))) {
+      sonuc.bekleyen.push(p.number);
+      continue;
+    }
+    try {
+      await gh.prBirlestir(p.number, p.head.sha);
+    } catch (e) {
+      if ([405, 409, 422].includes(e.githubDurum)) {
+        sonuc.bekleyen.push(p.number);
+        continue;
+      }
+      throw e;
+    }
+    await gh.dalSil(p.head.ref).catch(() => {});
+    sonuc.birlestirilen.push(p.number);
+  }
+  return sonuc;
+}
+
 // ---------- Yönlendirme ----------
 const YOLLAR = {
   "POST /v1/koy-kaydi": koyKaydi,
@@ -251,11 +309,17 @@ async function yonlendir(istek, env) {
 }
 
 export default {
+  async scheduled(_olay, env, ctx) {
+    ctx.waitUntil(
+      otomatikBirlestir(env).catch((e) => console.error("otomatik birleştirme:", e?.githubDurum ? e.message : e?.name)),
+    );
+  },
+
   async fetch(istek, env) {
     try {
       return await yonlendir(istek, env);
     } catch (e) {
-      if (e instanceof IstekHatasi) return hataYaniti(e.durum, e.message, e.basliklar);
+      if (e instanceof IstekHatasi) return hataYaniti(e.durum, e.message, e.basliklar, e.ekVeri);
       // Günlüğe kişisel veri yazılmaz: yalnızca hata türü / GitHub durum kodu.
       if (e && e.githubDurum) {
         console.error(e.message);

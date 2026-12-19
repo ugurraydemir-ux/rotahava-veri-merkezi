@@ -21,12 +21,17 @@ Uygulama ──► Cloudflare Worker ──► GİZLİ onay deposunda PR (rotaha
 ```
 
 1. Üye uygulamada koy bilgisini girer ve gönderir.
-2. Worker bilgiyi denetler (şema, konum, fotoğraf boyutu, EXIF, e-posta/telefon/bağlantı süzgeci)
-   ve **gizli onay deposunda** bir Pull Request (PR) açar.
-3. Moderatör orada inceler: **Merge** = onay, **Close** = ret.
-4. Onaylanan kayıtlar `aktar.yml` ile bu depoya aktarılır (`kayitlar/` ve `foto/` ayna olarak
+2. Worker bilgiyi denetler (şema, konum, fotoğraf boyutu, EXIF, e-posta/telefon/bağlantı süzgeci).
+3. **Otomatik içerik denetimi** (Cloudflare Workers AI, `@cf/meta/llama-4-scout-17b-16e-instruct`):
+   her fotoğraf ve not incelenir. Alkol, uyuşturucu, şiddet/silah/kan, çıplaklık/cinsel içerik,
+   nefret sembolü, yakından tanınabilir yüz veya okunabilir plaka varsa gönderi **hiç saklanmadan
+   reddedilir** ve uygulama "Uygunsuz görsel reddedildi" / "Uygunsuz metin reddedildi" mesajını gösterir.
+4. Temiz gönderi **gizli onay deposunda** `otomatik-onay` etiketli bir PR olur ve otomatik kontrol de
+   yeşilse **2 dakika sonra kendiliğinden onaylanır**. Denetim emin olamazsa (hata, zaman aşımı,
+   konu dışı fotoğraf) PR `elle-kontrol` etiketiyle moderatöre kalır.
+5. Onaylanan kayıtlar `aktar.yml` ile bu depoya aktarılır (`kayitlar/` ve `foto/` ayna olarak
    eşitlenir; silinenler buradan da silinir). Bu depo **onaylanmamış içerik hiç almaz**.
-5. Bu depoda `main` dalına her aktarımda `yayin.yml` iş akışı `index.json` dosyasını yeniden üretir.
+6. Bu depoda `main` dalına her aktarımda `yayin.yml` iş akışı `index.json` dosyasını yeniden üretir.
 
 Moderasyon, etiketler (`onay-bekliyor`, `silme-talebi`, `bildirim`) ve bildirimler gizli onay
 deposundadır; ayrıntılar oradaki README'de.
@@ -52,6 +57,8 @@ deposundadır; ayrıntılar oradaki README'de.
 - **Not:** Silinen kayıtlar yayından ve depodaki güncel dosyalardan kalkar; ancak git geçmişinde ve
   önceki commit'lerde izi kalabilir. Kişisel veri içerdiği anlaşılan bir içerik için geçmişin
   temizlenmesi gerekiyorsa GitHub Destek'ten (Support) "sensitive data removal" istenmelidir.
+- Fotoğraf ve notlar otomatik denetim için Cloudflare Workers AI'da işlenir; denetim sonucu dışında
+  hiçbir şey saklanmaz ve görseller günlüğe yazılmaz.
 - Veriler Cloudflare (ABD) ve GitHub (ABD) sunucularında işlenir; üyeler gönderim sırasında
   yurt dışına aktarıma açık rıza verir.
 

@@ -33,4 +33,9 @@ export const ETIKET = {
   onay: "onay-bekliyor",
   silme: "silme-talebi",
   bildirim: "bildirim",
+  otomatik: "otomatik-onay", // 2 dakika sonra Worker cron'u birleştirir
+  elle: "elle-kontrol", // otomatik denetim emin olamadı; moderatör bakmalı
 };
+
+export const OTOMATIK_ONAY_BEKLEME_MS = 2 * 60 * 1000;
+export const CRON_MAX_BIRLESTIRME = 10; // ücretsiz plan: çağrı başına ≤50 alt istek

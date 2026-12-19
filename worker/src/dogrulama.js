@@ -7,10 +7,11 @@ import {
 } from "../../scripts/lib/sabitler.js";
 
 export class IstekHatasi extends Error {
-  constructor(durum, mesaj, basliklar) {
+  constructor(durum, mesaj, basliklar, ekVeri) {
     super(mesaj);
     this.durum = durum;
     this.basliklar = basliklar;
+    this.ekVeri = ekVeri;
   }
 }
 

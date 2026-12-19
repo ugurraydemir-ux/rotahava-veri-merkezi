@@ -150,6 +150,22 @@ Bu adres gizli değildir; **token ve HMAC anahtarı ise asla paylaşılmaz**.
 
 ---
 
+## Otomatik denetim ve 2 dakikalık otomatik onay
+
+- Worker her fotoğrafı ve notu Cloudflare Workers AI ile denetler (ek kurulum gerekmez; `wrangler.toml`
+  içindeki `[ai]` bölümü yeterli). Uygunsuz içerik anında reddedilir, hiçbir yere kaydedilmez.
+- Temiz gönderiler onay deposunda `otomatik-onay` etiketiyle açılır. Worker her dakika çalışan bir
+  zamanlayıcıyla (`[triggers] crons`) 2 dakikayı dolduran ve otomatik kontrolü yeşil olan PR'ları
+  kendisi birleştirir. **Silme talepleri** de aynı şekilde 2 dakika sonra kendiliğinden onaylanır.
+- `elle-kontrol` etiketli PR'lar asla otomatik onaylanmaz; siz Merge veya Close yaparsınız.
+- **Durdurmak isterseniz:** 2 dakika dolmadan PR'ı kapatın (Close) veya `otomatik-onay` etiketini kaldırın.
+  **Sonradan geri almak için:** birleşmiş PR'ı açın → **Revert** düğmesi → açılan PR'ı Merge edin;
+  kayıt birkaç dakika içinde yayından kalkar.
+- Onay deposunda `otomatik-onay` ve `elle-kontrol` etiketleri de bulunmalıdır (Issues → Labels).
+- Ücretsiz Workers AI kotası günde 10.000 "neuron"dur; bir fotoğraf denetimi yaklaşık 50–80 neuron
+  harcar (günde ~120–150 fotoğraf). Kota biterse gönderiler reddedilmez, `elle-kontrol` olarak size gelir.
+- Zamanlayıcı yeni yayınlandıktan sonra ilk çalışması birkaç dakika sürebilir.
+
 ## Sık sorulanlar
 
 - **Güncelleme nasıl yapılır?** Kod değişince `worker` klasöründe `npx wrangler deploy` yeter.

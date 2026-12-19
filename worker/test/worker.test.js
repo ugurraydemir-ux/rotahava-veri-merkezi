@@ -121,7 +121,8 @@ test("koy kaydı: dal + commit + PR + etiket; dosyalarda cihaz anahtarı ve IP y
   assert.match(pr.body, new RegExp(`github\\.com/${ONAY_DEPO}/blob/yenicommit/foto/${id}-1\\.jpg\\?raw=true`));
   assert.match(pr.body, new RegExp(`<!-- uye:${kod} -->`));
   const etiket = JSON.parse(gh.cagrilar.at(-1).govde);
-  assert.deepEqual(etiket.labels, ["onay-bekliyor"]);
+  assert.deepEqual(etiket.labels, ["onay-bekliyor", "otomatik-onay"]);
+  assert.match(pr.body, /Otomatik içerik denetimi/);
   // Gönderi tamamen gizli onay deposuna gider
   for (const c of gh.cagrilar) assert.ok(c.url.includes(`/repos/${ONAY_DEPO}/`), c.url);
 
