@@ -64,9 +64,11 @@ Uygulama ──► Cloudflare Worker ──► içerik süzgeci (Workers AI)
 
 ## AIS gemi izleme
 
-Worker ayrıca `GET /v1/ais` uç noktasını sunar (uygulamadaki "AIS ekranı"). AIS verisi bu depoya yazılmaz ve
-kalıcı saklanmaz; yalnızca kısa süreli önbellekten aktarılır. Canlı kaynak bağlanınca uygulamada
-"AIS verisi: <sağlayıcı>" atfı gösterilir. Ayrıntı: [`worker/KURULUM.md`](worker/KURULUM.md).
+Worker ayrıca `/v1/ais` uç noktalarını sunar (uygulamadaki "AIS ekranı"). Kaynak: **Open Waters AIS**
+(https://openwaters.io/ais/). AIS verisi bu depoya yazılmaz ve kalıcı saklanmaz. Uygulamada şu atıflar gösterilir:
+"AIS verisi: Open Waters AIS" ve yanıttaki `atiflar` listesi (ör. "Data: AISHub contributors", "Contains information
+from the Open Waters AIS volunteer database, available under the Open Database License (ODbL) 1.0").
+Ayrıntı: [`worker/KURULUM.md`](worker/KURULUM.md).
 
 ## Lisans
 

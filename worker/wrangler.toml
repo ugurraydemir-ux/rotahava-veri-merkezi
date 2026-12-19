@@ -17,6 +17,11 @@ ONAY_REPO = "ugurraydemir-ux/rotahava-veri-merkezi-onay"
 YAYIN_REPO = "ugurraydemir-ux/rotahava-veri-merkezi"
 GITHUB_BRANCH = "main"
 YAYIN_URL = "https://ugurraydemir-ux.github.io/rotahava-veri-merkezi/index.json"
+# AIS gemi izleme: veri sağlayıcısı (src/openwaters.js). Kişisel Open Waters anahtarı Worker tarafından
+# otomatik alınır ve Durable Object deposunda saklanır (dosyaya yazılmaz).
+AIS_SAGLAYICI = "openwaters"
+# Yayınlanmayacak kayıt kaynakları (virgülle). aisstream: yeniden kullanım koşulu yayımlanmamış, 31.12.2026'da kapanıyor.
+AIS_HARIC_KAYNAKLAR = "aisstream"
 
 # Eski hız sınırı deposu (v1). v2'de kullanılmıyor; geri dönüş için duruyor.
 [[kv_namespaces]]

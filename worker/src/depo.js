@@ -12,7 +12,9 @@ const yanit = (veri, durum = 200) =>
 export class VeriDeposu {
   constructor(state) {
     this.storage = state.storage;
-    this.aisKaro = new Map(); // AIS karo önbelleği: yalnız bellekte (yazma maliyeti yok), 60 sn
+    this.aisOnbellek = new Map(); // AIS yanıt önbelleği (yalnız bellekte)
+    this.owDk = 0;
+    this.owSayac = 0;
   }
 
   async fetch(istek) {
@@ -118,21 +120,36 @@ export class VeriDeposu {
     return { faydali: liste.length, benim };
   }
 
-  // ---------- AIS: hız sınırı + karo önbelleği tek çağrıda ----------
-  async _aisAl({ gun, sayac, limit, anahtarlar, simdi }) {
+  // ---------- AIS: hız sınırı + önbellek + kaynak bütçesi tek çağrıda ----------
+  // Önbellek yalnız bellekte (yazma maliyeti yok). Bütçe: dakikada en fazla butceDk kaynak isteği
+  // (Open Waters kişisel sınırı dakikada 60 alan/liste sorgusu; pay bırakılır).
+  async _aisAl({ gun, sayac, limit, anahtar, simdi, ttlMs, butceDk = 50 }) {
     const s = await this._sinir({ gun, sayaclar: [[sayac, limit]] });
     if (!s.ok) return { ok: false };
-    const karolar = {};
-    for (const k of anahtarlar) {
-      const v = this.aisKaro.get(k);
-      if (v && v.bitis > simdi) karolar[k] = v.gemiler;
+    const k = this.aisOnbellek.get(anahtar);
+    if (k && simdi - k.zaman < ttlMs) return { ok: true, taze: k };
+    const dk = Math.floor(simdi / 60000);
+    if (this.owDk !== dk) {
+      this.owDk = dk;
+      this.owSayac = 0;
     }
-    return { ok: true, karolar };
+    const butce = this.owSayac < butceDk;
+    if (butce) this.owSayac++;
+    const token = butce ? ((await this.storage.get("ow:token")) ?? null) : null;
+    return { ok: true, eski: k && simdi - k.zaman < 10 * 60000 ? k : null, butce, token };
   }
 
-  async _aisKoy({ karolar, bitis }) {
-    if (this.aisKaro.size > 5000) for (const [k, v] of this.aisKaro) if (v.bitis < Date.now()) this.aisKaro.delete(k);
-    for (const [k, gemiler] of Object.entries(karolar)) this.aisKaro.set(k, { bitis, gemiler });
+  async _aisKoy({ anahtar, veri, zaman }) {
+    if (this.aisOnbellek.size >= 300) {
+      const eskiler = [...this.aisOnbellek].sort((a, b) => a[1].zaman - b[1].zaman);
+      for (const [a] of eskiler.slice(0, 100)) this.aisOnbellek.delete(a);
+    }
+    this.aisOnbellek.set(anahtar, { zaman, veri });
+    return { ok: true };
+  }
+
+  async _owTokenKoy({ token }) {
+    await this.storage.put("ow:token", token);
     return { ok: true };
   }
 

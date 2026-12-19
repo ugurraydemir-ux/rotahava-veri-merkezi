@@ -1,20 +1,42 @@
-// AIS gemi izleme: GET /v1/ais sözleşmesi, kaynaktan bağımsız yardımcılar, sağlayıcı arayüzü,
-// 0,5° karo önbelleği ve ?ornek=1 deneme verisi.
+// AIS gemi izleme: /v1/ais sözleşmesi, kaynaktan bağımsız yardımcılar, sağlayıcı arayüzü ve ?ornek=1 deneme verisi.
 //
-// Sağlayıcı arayüzü (REST yoklama için): SAGLAYICILAR[ad] = (env) => ({
-//   kaynak: "atıf adı",                                   // yanıttaki "kaynak" alanı
-//   async gemiler({minLat,minLon,maxLat,maxLon}) → [ham]   // ham: gemiKaydi() girdisi biçiminde nesneler
+// Sağlayıcı arayüzü: SAGLAYICILAR[ad] = (baglam) => ({
+//   kaynak: "Open Waters AIS",
+//   async gemiler(kutu)        → { ham: [...], kesildi: bool, kaynaklar: [slug] }
+//   async gemi(mmsi)           → { ham, ek: {...}, kaynaklar } | null
+//   async iz(mmsi, {from,to})  → { noktalar: [[lat,lon,iso|null,sog|null]], kesildi, kaynaklar } | null
+//   async ara(q, around)       → { ham: [...], kaynaklar }
 // })
-// Etkin sağlayıcı env.AIS_SAGLAYICI ile seçilir (wrangler.toml [vars]); gizli anahtarı sağlayıcı kendisi okur.
-// Henüz sağlayıcı yok: uç nokta 503 ais_kaynak_yok döner.
+// baglam: { env, token, tokenKoy(token) }. "ham" nesneleri gemiKaydi() girdisi biçimindedir.
+// Etkin sağlayıcı env.AIS_SAGLAYICI ile seçilir (wrangler.toml [vars]).
 
-export const AIS_MAX_DERECE = 4; // bbox en fazla ~4°×4°
 export const AIS_BAYAT_MS = 30 * 60 * 1000; // 30 dakikadan eski konum gösterilmez
 export const AIS_MAX_GEMI = 1500;
-// İzin verilen bölge: Ege, Türkiye Akdenizi, Marmara, Karadeniz (ve kıyıları).
+export const AIS_ALAN_SINIRI = 390; // derece²; Open Waters kişisel sınırı 400 (pay bırakıldı)
+export const AIS_IZGARA = 0.25; // önbellek isabeti için kutu bu ızgaraya yuvarlanır
+export const AIS_YENILE_SN = 60;
+export const IZ_MAX_NOKTA = 300;
+// Hizmet bölgesi: Ege, Türkiye Akdenizi, Marmara, Karadeniz (ve kıyıları). Daha büyük görünüm buraya kırpılır.
 export const AIS_BOLGE = { latMin: 30, latMax: 47.5, lonMin: 19, lonMax: 42 };
 
-/** "minLat,minLon,maxLat,maxLon" → nesne. Geçersizse hata metni döner. */
+// Kaynak (record "source") → atıf metni. Bilinmeyen kaynaklar gönüllü veri tabanı sayılır.
+export const ATIF = {
+  _gonullu: "Contains information from the Open Waters AIS volunteer database, available under the Open Database License (ODbL) 1.0",
+  kystverket: "Contains data under the Norwegian Licence for Open Government Data (NLOD) 2.0, distributed by the Norwegian Coastal Administration",
+  barentswatch: "Data delivered by BarentsWatch; AIS data from the Norwegian Coastal Administration under NLOD 2.0",
+  digitraffic: "Source: Fintraffic / digitraffic.fi (CC BY 4.0)",
+  aishub: "Data: AISHub contributors",
+  aisstream: "aisstream.io",
+};
+export function atiflarBul(kaynaklar) {
+  const s = new Set();
+  for (const k of kaynaklar) s.add(Object.hasOwn(ATIF, k) && k !== "_gonullu" ? ATIF[k] : ATIF._gonullu);
+  return ["Open Waters AIS (https://openwaters.io/ais/)", ...[...s].sort()];
+}
+
+const kat = (v) => Math.round(v * 1e6) / 1e6;
+
+/** "minLat,minLon,maxLat,maxLon" → hizmet bölgesine kırpılmış kutu. */
 export function aisBboxDogrula(metin) {
   if (typeof metin !== "string" || !metin) return { hata: "bbox gerekli: minLat,minLon,maxLat,maxLon" };
   const p = metin.split(",").map((x) => x.trim());
@@ -22,13 +44,37 @@ export function aisBboxDogrula(metin) {
     return { hata: "bbox biçimi: minLat,minLon,maxLat,maxLon (ondalık derece)" };
   const [minLat, minLon, maxLat, maxLon] = p.map(Number);
   if (minLat >= maxLat || minLon >= maxLon) return { hata: "bbox: min değerler max değerlerden küçük olmalı" };
-  if (maxLat - minLat > AIS_MAX_DERECE || maxLon - minLon > AIS_MAX_DERECE)
-    return { hata: `bbox en fazla ${AIS_MAX_DERECE}°×${AIS_MAX_DERECE}° olabilir` };
   const b = AIS_BOLGE;
-  if (maxLat < b.latMin || minLat > b.latMax || maxLon < b.lonMin || minLon > b.lonMax)
+  const k = {
+    minLat: Math.max(minLat, b.latMin), minLon: Math.max(minLon, b.lonMin),
+    maxLat: Math.min(maxLat, b.latMax), maxLon: Math.min(maxLon, b.lonMax),
+  };
+  if (k.minLat >= k.maxLat || k.minLon >= k.maxLon)
     return { hata: "bbox hizmet bölgesinin (Ege, Akdeniz, Marmara, Karadeniz) dışında" };
-  return { bbox: { minLat, minLon, maxLat, maxLon } };
+  const bolgeyeKirpildi = k.minLat !== minLat || k.minLon !== minLon || k.maxLat !== maxLat || k.maxLon !== maxLon;
+  return { bbox: k, bolgeyeKirpildi };
 }
+
+/**
+ * Sağlayıcıya gidecek kutu: alan sınırını aşan görünüm merkezden küçültülür, sonra 0,25° ızgaraya
+ * dışa doğru yuvarlanır (aynı bölgeye bakan kullanıcılar aynı önbelleği paylaşır).
+ */
+export function sorguKutusu(b, sinir = AIS_ALAN_SINIRI) {
+  const q = (v, f) => kat(f(kat(v / AIS_IZGARA)) * AIS_IZGARA);
+  const cLat = (b.minLat + b.maxLat) / 2, cLon = (b.minLon + b.maxLon) / 2;
+  const g = b.maxLon - b.minLon, y = b.maxLat - b.minLat;
+  let k = Math.min(1, Math.sqrt(sinir / (g * y)));
+  for (let i = 0; i < 60; i++) {
+    const kutu = {
+      minLat: q(cLat - (y * k) / 2, Math.floor), minLon: q(cLon - (g * k) / 2, Math.floor),
+      maxLat: q(cLat + (y * k) / 2, Math.ceil), maxLon: q(cLon + (g * k) / 2, Math.ceil),
+    };
+    if ((kutu.maxLat - kutu.minLat) * (kutu.maxLon - kutu.minLon) <= sinir) return { kutu, kirpildi: k < 1 };
+    k *= 0.95;
+  }
+  return { kutu: { minLat: q(cLat - 1, Math.floor), minLon: q(cLon - 1, Math.floor), maxLat: q(cLat + 1, Math.ceil), maxLon: q(cLon + 1, Math.ceil) }, kirpildi: true };
+}
+export const kutuAnahtari = (k) => `${k.minLat},${k.minLon},${k.maxLat},${k.maxLon}`;
 
 /** AIS gemi tipi kodu (0–99) → uygulamadaki grup. */
 export function tipGrubu(tip) {
@@ -45,17 +91,17 @@ export function tipGrubu(tip) {
 }
 
 const sayiVeya = (v, min, max, yok) => (Number.isFinite(v) && v >= min && v <= max && v !== yok ? v : null);
-const metinVeya = (v, max = 40) => {
+export const metinVeya = (v, max = 40) => {
   if (typeof v !== "string") return null;
-  const s = v.replace(/@+$/g, "").replace(/[\u0000-\u001f]/g, "").trim(); // AIS dolgu "@" karakteri
+  const s = v.replace(/@+/g, " ").replace(/[\u0000-\u001f]/g, "").replace(/\s+/g, " ").trim(); // AIS dolgu "@"
   return s ? s.slice(0, max) : null;
 };
 const yuvarla = (v, b) => (v === null ? null : Math.round(v * 10 ** b) / 10 ** b);
 
 /**
  * Ham alanlardan API gemi kaydı. AIS "yok" değerleri null olur:
- * sog 102.3, cog 360, heading 511, nav_durum 15, tip 0, boy/en 0.
- * Geçersiz MMSI veya konumda null döner.
+ * sog 102.3, cog 360, heading 511, nav_durum 15, tip 0, boy/en 0. Geçersiz MMSI veya konumda null.
+ * "kaynak": kaydın veri kaynağı (lisans gereği her kayıtla birlikte taşınır).
  */
 export function gemiKaydi(h) {
   const mmsi = Number(h.mmsi);
@@ -66,14 +112,11 @@ export function gemiKaydi(h) {
   const zaman = new Date(h.son_gorulme);
   if (Number.isNaN(zaman.getTime())) return null;
   const tip = Number.isInteger(h.tip) && h.tip > 0 && h.tip < 100 ? h.tip : null;
-  const imo = Number.isInteger(h.imo) && h.imo >= 1000000 && h.imo <= 9999999 ? h.imo : null;
-  const boy = sayiVeya(h.boy, 1, 500, null);
-  const en = sayiVeya(h.en, 1, 80, null);
   return {
     mmsi,
     ad: metinVeya(h.ad, 30),
     cagri: metinVeya(h.cagri, 10),
-    imo,
+    imo: Number.isInteger(h.imo) && h.imo >= 1000000 && h.imo <= 9999999 ? h.imo : null,
     tip,
     tip_grubu: tipGrubu(tip),
     lat: yuvarla(lat, 5),
@@ -82,11 +125,12 @@ export function gemiKaydi(h) {
     cog: yuvarla(sayiVeya(h.cog, 0, 359.9, null), 1),
     heading: sayiVeya(h.heading, 0, 359, null),
     nav_durum: Number.isInteger(h.nav_durum) && h.nav_durum >= 0 && h.nav_durum <= 14 ? h.nav_durum : null,
-    boy,
-    en,
+    boy: sayiVeya(h.boy, 1, 500, null),
+    en: sayiVeya(h.en, 1, 80, null),
     hedef: metinVeya(h.hedef, 30),
     eta: metinVeya(h.eta, 20),
     son_gorulme: zaman.toISOString(),
+    kaynak: typeof h.kaynak === "string" ? h.kaynak.slice(0, 30) : null,
   };
 }
 
@@ -99,9 +143,24 @@ export function gemileriSec(gemiler, bbox, simdi = Date.now()) {
     .slice(0, AIS_MAX_GEMI);
 }
 
-export const aisYaniti = (gemiler, durum, simdi, kaynak) => ({
-  surum: 1, guncelleme: new Date(simdi).toISOString(), kaynak, durum, gemiler,
+export const aisYaniti = (gemiler, { durum = "canli", simdi = Date.now(), kaynak, kesildi = false, atiflar = [] }) => ({
+  surum: 1, guncelleme: new Date(simdi).toISOString(), kaynak, durum, yenile_sn: AIS_YENILE_SN, kesildi, atiflar, gemiler,
 });
+
+/** İz sadeleştirme: en fazla `max` nokta; ilk ve son nokta korunur, aradakiler eşit aralıkla seçilir. */
+export function izSadelestir(noktalar, max = IZ_MAX_NOKTA) {
+  if (noktalar.length <= max) return noktalar;
+  const s = [];
+  for (let i = 0; i < max; i++) s.push(noktalar[Math.round((i * (noktalar.length - 1)) / (max - 1))]);
+  return s;
+}
+
+export const mmsiDogrula = (m) => (/^\d{9}$/.test(m || "") ? Number(m) : null);
+
+// ---------- Sağlayıcı kaydı ----------
+export const SAGLAYICILAR = {};
+export const saglayiciAdi = (env) =>
+  env.AIS_SAGLAYICI && Object.hasOwn(SAGLAYICILAR, env.AIS_SAGLAYICI) ? env.AIS_SAGLAYICI : null;
 
 // ---------- ?ornek=1 deneme verisi (Bodrum çevresi, MMSI'ler 999 ile başlar: GERÇEK DEĞİL) ----------
 // [mmsi, ad, çağrı, tip, lat, lon, sog, cog, nav_durum, boy, en, hedef]
@@ -128,77 +187,34 @@ const ORNEK = [
   [999000020, "ORNEK YAT KARAYEL", "TCX020", 37, 36.9500, 27.4300, 15.0, 30, 0, 24, 6, "BODRUM"],
 ];
 
+const ilerlet = (lat, lon, sog, cog, saat) => {
+  if (!(sog > 0.5) || cog === null) return [lat, lon];
+  const nm = sog * saat;
+  return [lat + (nm / 60) * Math.cos((cog * Math.PI) / 180),
+    lon + ((nm / 60) * Math.sin((cog * Math.PI) / 180)) / Math.cos((lat * Math.PI) / 180)];
+};
+
 /** Deneme gemileri; hareket edenler zamanla rotaları boyunca ilerler (10 dakikalık döngü). */
 export function ornekGemiler(simdi = Date.now()) {
-  const dongu = (simdi % 600000) / 3600000; // saat cinsinden 0–1/6
+  const dongu = (simdi % 600000) / 3600000;
   return ORNEK.map(([mmsi, ad, cagri, tip, lat, lon, sog, cog, nav, boy, en, hedef], i) => {
-    let la = lat, lo = lon;
-    if (sog > 0.5 && cog !== null) {
-      const nm = sog * dongu;
-      la += (nm / 60) * Math.cos((cog * Math.PI) / 180);
-      lo += (nm / 60) * Math.sin((cog * Math.PI) / 180) / Math.cos((lat * Math.PI) / 180);
-    }
+    const [la, lo] = ilerlet(lat, lon, sog, cog, dongu);
     return gemiKaydi({
       mmsi, ad, cagri, imo: null, tip, lat: la, lon: lo, sog, cog, heading: cog === null ? null : Math.round(cog),
       nav_durum: nav, boy, en, hedef, eta: hedef ? "12-20 18:00" : null,
-      son_gorulme: new Date(simdi - (i % 7) * 20000).toISOString(),
+      son_gorulme: new Date(simdi - (i % 7) * 20000).toISOString(), kaynak: "ornek",
     });
   });
 }
 
-// ---------- Sağlayıcı kaydı ----------
-export const SAGLAYICILAR = {};
-export function aisSaglayicisi(env) {
-  const f = env.AIS_SAGLAYICI && Object.hasOwn(SAGLAYICILAR, env.AIS_SAGLAYICI) ? SAGLAYICILAR[env.AIS_SAGLAYICI] : null;
-  return f ? f(env) : null;
-}
-
-// ---------- 0,5° karo önbelleği (ücretli sağlayıcı kredisini korur) ----------
-export const KARO = 0.5;
-export const KARO_SURE_MS = 60 * 1000;
-const kat = (v) => Math.round(v * 1000) / 1000;
-
-/** Bbox'ı örten hizalı 0,5° karoların anahtarları ("lat:lon", karonun güneybatı köşesi). */
-export function karolar(b) {
-  const a = [];
-  for (let la = Math.floor(b.minLat / KARO) * KARO; la < b.maxLat; la = kat(la + KARO))
-    for (let lo = Math.floor(b.minLon / KARO) * KARO; lo < b.maxLon; lo = kat(lo + KARO)) a.push(`${kat(la)}:${kat(lo)}`);
-  return a;
-}
-const karoOf = (g) => `${kat(Math.floor(g.lat / KARO) * KARO)}:${kat(Math.floor(g.lon / KARO) * KARO)}`;
-
-/** Karo anahtarlarını örten tek dikdörtgen (eksik karolar tek istekte çekilir). */
-export function karoKutusu(anahtarlar) {
-  const n = anahtarlar.map((k) => k.split(":").map(Number));
-  return {
-    minLat: Math.min(...n.map(([a]) => a)), minLon: Math.min(...n.map(([, o]) => o)),
-    maxLat: kat(Math.max(...n.map(([a]) => a)) + KARO), maxLon: kat(Math.max(...n.map(([, o]) => o)) + KARO),
-  };
-}
-
-/**
- * Önbellekli getirme. onbellek: { al(anahtarlar) → {anahtar: gemiler[]}, koy({anahtar: gemiler[]}) }.
- * Eksik karolar sağlayıcıdan TEK istekle alınır; gelen gemiler karolara dağıtılır (boş karolar da saklanır).
- */
-export async function onbellekliGemiler(saglayici, bbox, onbellek, simdi = Date.now()) {
-  const anahtarlar = karolar(bbox);
-  const var_ = (await onbellek.al(anahtarlar)) || {};
-  const eksik = anahtarlar.filter((k) => !var_[k]);
-  if (eksik.length) {
-    const ham = await saglayici.gemiler(karoKutusu(eksik));
-    const yeni = Object.fromEntries(eksik.map((k) => [k, []]));
-    for (const h of ham || []) {
-      const g = gemiKaydi(h);
-      if (g && yeni[karoOf(g)]) yeni[karoOf(g)].push(g);
-    }
-    await onbellek.koy(yeni);
-    Object.assign(var_, yeni);
+/** Deneme izi: geminin son 2 saatlik geçmişi (5 dakikada bir). */
+export function ornekIz(mmsi, simdi = Date.now()) {
+  const g = ornekGemiler(simdi).find((x) => x.mmsi === mmsi);
+  if (!g) return null;
+  const n = [];
+  for (let dk = 120; dk >= 0; dk -= 5) {
+    const [la, lo] = ilerlet(g.lat, g.lon, g.sog, g.cog === null ? null : (g.cog + 180) % 360, dk / 60);
+    n.push([yuvarla(la, 5), yuvarla(lo, 5), new Date(simdi - dk * 60000).toISOString(), g.sog]);
   }
-  const enYeni = new Map();
-  for (const k of anahtarlar)
-    for (const g of var_[k] || []) {
-      const o = enYeni.get(g.mmsi);
-      if (!o || Date.parse(g.son_gorulme) > Date.parse(o.son_gorulme)) enYeni.set(g.mmsi, g);
-    }
-  return gemileriSec([...enYeni.values()], bbox, simdi);
+  return n;
 }

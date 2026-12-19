@@ -190,19 +190,34 @@ Bu adres gizli değildir; **token ve HMAC anahtarı ise asla paylaşılmaz**.
 - **GitHub API:** saatte 5.000 istek (bir kayıt ≈ 6–8 istek).
 - **Workers AI:** günde 10.000 neuron.
 
-## AIS gemi izleme (GET /v1/ais)
+## AIS gemi izleme (/v1/ais)
 
-- **Durum:** canlı AIS veri kaynağı henüz seçilmedi; uç nokta `503 ais_kaynak_yok` döner.
-  Kaynak seçilince `src/ais.js` içindeki `SAGLAYICILAR` listesine bir bağdaştırıcı eklenir ve
-  `wrangler.toml` `[vars]` bölümüne `AIS_SAGLAYICI = "<ad>"` yazılır (anahtarı `wrangler secret put` ile).
-  Uygulamanın kullandığı yanıt biçimi değişmez.
-- **Deneme verisi:** `?ornek=1` eklenirse Bodrum çevresinde 20 sahte gemi döner (MMSI 999… ile başlar, gerçek değil;
-  hareketli olanlar 10 dakikalık döngüyle ilerler). Örnek: `/v1/ais?bbox=36.6,26.9,37.3,27.9&ornek=1`.
-- **Kredi tasarrufu:** istenen bölge 0,5°'lik karolara bölünür; her karo 60 sn önbellekte tutulur
-  (Durable Object belleğinde, yazma maliyeti yok). Eksik karolar sağlayıcıdan **tek istekle** alınır.
-- 30 dakikadan eski konumlar gösterilmez; yanıt başına en fazla 1.500 gemi. IP başına günde 3.000 istek
-  (~10 sn'de bir yenilemeyle ~8 saat).
-- AIS verisi depoya yazılmaz, kalıcı saklanmaz. Atıf (canlı veri gelince uygulamada): "AIS verisi: <sağlayıcı adı>".
+- **Kaynak:** Open Waters AIS (https://ais.openwaters.io), REST yoklama. Worker, RotaHava'ya ait **ayrı** bir kişisel
+  anahtarı ilk istekte kendisi alır (POST /v1/keys, Ed25519 imzalı) ve Durable Object deposunda saklar; anahtar
+  geçersiz olursa (401) yenisini alır. Kimsenin anahtar yapıştırması gerekmez. Başka bir ürünün (ör. AIS-Takip)
+  anahtarı kullanılmaz. İstersek elle anahtar da verilebilir: `npx wrangler secret put OPENWATERS_TOKEN`.
+- ⚠️ **Ticari kullanım:** Open Waters'ın ücretsiz kişisel katmanı **ticari olmayan** kullanım içindir. RotaHava
+  mağazaya (ücretli Pro/Premium ile) çıkmadan önce ücretli **Region** veya **World** planına geçilmelidir
+  (partner anahtarı `OPENWATERS_TOKEN` olarak girilir; kod değişmez).
+- ⚠️ **Kaynak koşulları:** Ege'deki kayıtların çoğu `aishub` kaynaklıdır. AISHub, 1 Ocak 2027'den itibaren ham konumların
+  başkalarına aktarılmasını yasaklıyor (atıflı gösterime izin veriyor); bu tarihten önce koşullar yeniden kontrol edilmeli.
+  `aisstream` kayıtları (yeniden kullanım koşulu yok) `AIS_HARIC_KAYNAKLAR` ile yayından çıkarılır.
+- **Uç noktalar:**
+  - `GET /v1/ais?bbox=minLat,minLon,maxLat,maxLon`: görünümdeki gemiler. Görünüm hizmet bölgesine kırpılır;
+    400 derece² sınırını aşarsa merkezden küçültülür (`kesildi: true`). Kutu 0,25° ızgaraya yuvarlanır ve 50 sn
+    önbellekte tutulur: aynı bölgeye bakan tüm kullanıcılar tek kaynak isteğini paylaşır.
+  - `GET /v1/ais/gemi/{mmsi}`: ayrıntı (bayrak, draft, en yakın yer, sınıf A/B…), 20 sn önbellek.
+  - `GET /v1/ais/iz/{mmsi}`: son 24 saatlik iz, en fazla 300 nokta `[lat, lon, zaman, sog]`, 60 sn önbellek.
+  - `GET /v1/ais/ara?q=…&around=lat,lon`: ada veya MMSI başına göre arama (en az 2 karakter, en fazla 50 sonuç).
+- **Atıflar:** her yanıtta `atiflar` listesi vardır (kayıtların kaynağına göre: Open Waters, AISHub, gönüllü veri tabanı
+  ODbL, Kystverket NLOD 2.0, Digitraffic CC BY 4.0). Uygulama bunları AIS ekranında göstermelidir. Her gemi kaydında
+  `kaynak` alanı lisans gereği taşınır.
+- **Sınırlar:** kaynağa dakikada en fazla 50 istek (Open Waters kişisel sınırı 60); dolarsa önbellekteki son veri
+  (≤10 dk) döner, o da yoksa `429` (`Retry-After: 10`). IP başına günde 3.000 istek. 30 dakikadan eski konumlar
+  gösterilmez; yanıt başına en fazla 1.500 gemi.
+- **Deneme verisi:** `?ornek=1` tüm AIS uçlarında Bodrum çevresindeki 20 sahte gemiyi kullanır (MMSI 999…, gerçek değil).
+- **Hatalar:** `503 ais_kaynak_yok` (sağlayıcı yok veya anahtar alınamadı), `502 ais_kaynak_hatasi`, `400`, `404`, `429`.
+- AIS verisi depoya yazılmaz; yalnızca kısa süreli bellek önbelleğinde tutulur.
 
 ## Sık sorulanlar
 
@@ -229,7 +244,7 @@ Bu adres gizli değildir; **token ve HMAC anahtarı ise asla paylaşılmaz**.
 | `POST /v1/bildir` | `{"kayit_id","neden","aciklama","cihaz_anahtari"?}` | `202 {"durum":"alindi"}`, `404` |
 | `POST /v1/faydali` | `{"kayit_id","cihaz_anahtari"}` | `200 {"faydali":n,"benim":bool}` (aç/kapa) |
 | `GET /v1/saglik` | — | `200 {"ok":true}` |
-| `GET /v1/ais?bbox=minLat,minLon,maxLat,maxLon[&ornek=1]` | — (bbox en fazla 4°×4°, Ege/Akdeniz/Marmara/Karadeniz) | `200 {"surum":1,"guncelleme","kaynak","durum":"canli"\|"toplaniyor","gemiler":[…]}`, `400`, `429`, `502 {"kod":"ais_kaynak_hatasi"}`, `503 {"hata":"AIS veri kaynağı tanımlı değil","kod":"ais_kaynak_yok"}` |
+| `GET /v1/ais?bbox=…` · `/v1/ais/gemi/{mmsi}` · `/v1/ais/iz/{mmsi}` · `/v1/ais/ara?q=` | — (bkz. "AIS gemi izleme") | `200`, `400`, `404`, `429`, `502 ais_kaynak_hatasi`, `503 {"hata":"AIS veri kaynağı tanımlı değil","kod":"ais_kaynak_yok"}` |
 | `/v1/yonetim/*` | `Authorization: Bearer <ADMIN_TOKEN>` | `geri-yukle`, `sil`, `gizliler`, `ice-aktar` |
 
 Kayıt biçimi: `{"id","lat","lon","koy_adi","derinlik_m"(null olabilir),"dip"([] olabilir),"tutuculuk",

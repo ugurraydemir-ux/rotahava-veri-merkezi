@@ -11,8 +11,10 @@ import { gonderiDenetle } from "./moderasyon.js";
 import { VeriDeposu, depoIstemcisi } from "./depo.js";
 import { bildirimBasligi, bildirimGovdesi } from "./pr-govde.js";
 import {
-  aisBboxDogrula, gemileriSec, aisYaniti, ornekGemiler, aisSaglayicisi, karolar, onbellekliGemiler, KARO_SURE_MS,
+  aisBboxDogrula, sorguKutusu, kutuAnahtari, gemiKaydi, gemileriSec, aisYaniti, atiflarBul, izSadelestir,
+  mmsiDogrula, metinVeya, ornekGemiler, ornekIz, SAGLAYICILAR, saglayiciAdi, AIS_MAX_GEMI,
 } from "./ais.js";
+import { KaynakYokHatasi } from "./openwaters.js";
 import { fotoSorunu } from "../../scripts/lib/gorsel.js";
 import {
   icKayitOlustur, dosyaKaydi, apiKaydi, kayitYolu, kayitDosyasiDogrula,
@@ -263,43 +265,149 @@ async function faydali(istek, env, depo) {
   return json({ faydali: r.faydali, benim: r.benim });
 }
 
-// ---------- GET /v1/ais?bbox=minLat,minLon,maxLat,maxLon[&ornek=1] ----------
-// Sağlayıcı tanımlı değilse 503 ais_kaynak_yok. ?ornek=1 → Bodrum çevresinde 20 sahte gemi (MMSI 999…).
-// Canlı yolda: IP sınırı ve 0,5° karo önbelleği DO'da tek çağrıda; eksik karolar sağlayıcıdan tek istekle.
-async function ais(istek, env, depo) {
-  const url = new URL(istek.url);
-  const b = aisBboxDogrula(url.searchParams.get("bbox"));
-  if (b.hata) hata(400, b.hata);
+// ---------- AIS (/v1/ais, /v1/ais/gemi/{mmsi}, /v1/ais/iz/{mmsi}, /v1/ais/ara) ----------
+// Ortak katman: IP sınırı, paylaşılan önbellek (DO belleği), kaynak bütçesi, anahtar yönetimi.
+// ?ornek=1 → Bodrum çevresinde 20 sahte gemi (MMSI 999…). Sağlayıcı yoksa 503 ais_kaynak_yok.
+const AIS_KAYNAK_YOK = () =>
+  new IstekHatasi(503, "AIS veri kaynağı tanımlı değil", undefined, { kod: "ais_kaynak_yok" });
+const haricKaynaklar = (env) => new Set(String(env.AIS_HARIC_KAYNAKLAR || "").split(",").map((s) => s.trim()).filter(Boolean));
+
+async function aisKatmani(istek, env, depo, { anahtar, ttlMs, kaynaktan }) {
   const simdi = Date.now();
-  const ornek = url.searchParams.get("ornek") === "1";
-  const saglayici = ornek ? null : aisSaglayicisi(env);
-  if (!ornek && !saglayici)
-    throw new IstekHatasi(503, "AIS veri kaynağı tanımlı değil", undefined, { kod: "ais_kaynak_yok" });
-  const anahtarlar = ornek ? [] : karolar(b.bbox).map((k) => `${env.AIS_SAGLAYICI}:${k}`);
+  const ad = saglayiciAdi(env);
+  if (!ad) throw AIS_KAYNAK_YOK();
   const r = await depo("aisAl", {
-    gun: gunDamgasi(), sayac: `ais:${await ipAnahtari(env, istek)}`, limit: SINIR.aisIpGunluk, anahtarlar, simdi,
+    gun: gunDamgasi(), sayac: `ais:${await ipAnahtari(env, istek)}`, limit: SINIR.aisIpGunluk,
+    anahtar: `${ad}:${anahtar}`, simdi, ttlMs,
   });
   if (!r.ok)
     throw new IstekHatasi(429, "Günlük sınıra ulaştınız. Lütfen yarın tekrar deneyin.", {
       "Retry-After": String(geceYarisinaSaniye()),
     });
-  if (ornek) return json(aisYaniti(gemileriSec(ornekGemiler(simdi), b.bbox, simdi), "canli", simdi, "ornek (gerçek değil)"));
-
-  const onek = `${env.AIS_SAGLAYICI}:`;
-  const onbellek = {
-    al: async () => Object.fromEntries(Object.entries(r.karolar).map(([k, v]) => [k.slice(onek.length), v])),
-    koy: (k) => depo("aisKoy", {
-      karolar: Object.fromEntries(Object.entries(k).map(([a, v]) => [onek + a, v])), bitis: simdi + KARO_SURE_MS,
-    }),
-  };
-  let gemiler;
+  if (r.taze) return r.taze;
+  if (!r.butce) {
+    if (r.eski) return r.eski;
+    throw new IstekHatasi(429, "AIS kaynağı şu an yoğun. Lütfen birkaç saniye sonra tekrar deneyin.", { "Retry-After": "10" });
+  }
+  const saglayici = SAGLAYICILAR[ad]({
+    env, token: r.token || env.OPENWATERS_TOKEN || null,
+    tokenKoy: (token) => depo("owTokenKoy", { token }),
+  });
+  let veri;
   try {
-    gemiler = await onbellekliGemiler(saglayici, b.bbox, onbellek, simdi);
+    veri = await kaynaktan(saglayici, simdi);
   } catch (e) {
-    console.error("ais sağlayıcı:", e?.name);
+    if (e instanceof KaynakYokHatasi) throw AIS_KAYNAK_YOK();
+    console.error("ais kaynak:", e?.owDurum || e?.name);
+    if (r.eski) return r.eski;
     throw new IstekHatasi(502, "AIS verisi şu an alınamıyor. Lütfen biraz sonra tekrar deneyin.", undefined, { kod: "ais_kaynak_hatasi" });
   }
-  return json(aisYaniti(gemiler, "canli", simdi, saglayici.kaynak));
+  await depo("aisKoy", { anahtar: `${ad}:${anahtar}`, veri, zaman: simdi });
+  return { zaman: simdi, veri };
+}
+
+const izinli = (env) => {
+  const h = haricKaynaklar(env);
+  return (g) => g && !h.has(g.kaynak);
+};
+
+async function ais(istek, env, depo) {
+  const url = new URL(istek.url);
+  const b = aisBboxDogrula(url.searchParams.get("bbox"));
+  if (b.hata) hata(400, b.hata);
+  if (url.searchParams.get("ornek") === "1") {
+    const simdi = Date.now();
+    return json(aisYaniti(gemileriSec(ornekGemiler(simdi), b.bbox, simdi), { simdi, kaynak: "ornek (gerçek değil)", atiflar: ["Örnek veri (gerçek değil)"] }));
+  }
+  const { kutu, kirpildi } = sorguKutusu(b.bbox);
+  const { zaman, veri } = await aisKatmani(istek, env, depo, {
+    anahtar: `v:${kutuAnahtari(kutu)}`, ttlMs: 50_000,
+    kaynaktan: async (s) => {
+      const d = await s.gemiler(kutu);
+      return { kaynak: s.kaynak, kesildi: d.kesildi, gemiler: d.ham.map(gemiKaydi).filter(izinli(env)) };
+    },
+  });
+  const sec = gemileriSec(veri.gemiler, b.bbox, Date.now());
+  return json(aisYaniti(sec, {
+    simdi: zaman, kaynak: veri.kaynak, atiflar: atiflarBul(new Set(sec.map((g) => g.kaynak))),
+    kesildi: kirpildi || b.bolgeyeKirpildi || veri.kesildi || sec.length >= AIS_MAX_GEMI,
+  }));
+}
+
+async function aisGemi(istek, env, depo, mmsiMetin) {
+  const mmsi = mmsiDogrula(mmsiMetin);
+  if (!mmsi) hata(400, "MMSI 9 haneli olmalı.");
+  if (new URL(istek.url).searchParams.get("ornek") === "1") {
+    const g = ornekGemiler().find((x) => x.mmsi === mmsi);
+    if (!g) hata(404, "Gemi bulunamadı.");
+    return json({ surum: 1, kaynak: "ornek (gerçek değil)", atiflar: ["Örnek veri (gerçek değil)"],
+      gemi: { ...g, bayrak: "TR", draft: null, yakin: "Bodrum, Türkiye", ilk_gorulme: null, sinif: "A" } });
+  }
+  const { veri } = await aisKatmani(istek, env, depo, {
+    anahtar: `g:${mmsi}`, ttlMs: 20_000,
+    kaynaktan: async (s) => {
+      const d = await s.gemi(mmsi);
+      const g = d && gemiKaydi(d.ham);
+      if (!g || !izinli(env)(g)) return { kaynak: s.kaynak, gemi: null };
+      return { kaynak: s.kaynak, atiflar: atiflarBul(new Set([g.kaynak])), gemi: { ...g, ...d.ek } };
+    },
+  });
+  if (!veri.gemi) hata(404, "Gemi bulunamadı.");
+  return json({ surum: 1, kaynak: veri.kaynak, atiflar: veri.atiflar, gemi: veri.gemi });
+}
+
+async function aisIz(istek, env, depo, mmsiMetin) {
+  const mmsi = mmsiDogrula(mmsiMetin);
+  if (!mmsi) hata(400, "MMSI 9 haneli olmalı.");
+  if (new URL(istek.url).searchParams.get("ornek") === "1") {
+    const n = ornekIz(mmsi);
+    if (!n) hata(404, "Gemi bulunamadı.");
+    return json({ surum: 1, mmsi, kaynak: "ornek (gerçek değil)", atiflar: ["Örnek veri (gerçek değil)"], kesildi: false, noktalar: n });
+  }
+  const { veri } = await aisKatmani(istek, env, depo, {
+    anahtar: `i:${mmsi}`, ttlMs: 60_000,
+    kaynaktan: async (s, simdi) => {
+      const d = await s.iz(mmsi, { from: new Date(simdi - 24 * 3600_000).toISOString().replace(/\.\d+Z$/, "Z"), to: new Date(simdi).toISOString().replace(/\.\d+Z$/, "Z") });
+      if (!d || haricKaynaklar(env).size && d.kaynaklar.length && d.kaynaklar.every((k) => haricKaynaklar(env).has(k)))
+        return { kaynak: s.kaynak, noktalar: null };
+      const noktalar = izSadelestir(d.noktalar);
+      return { kaynak: s.kaynak, atiflar: atiflarBul(d.kaynaklar), kesildi: d.kesildi || noktalar.length < d.noktalar.length, noktalar };
+    },
+  });
+  if (!veri.noktalar) hata(404, "Bu gemi için iz bulunamadı.");
+  return json({ surum: 1, mmsi, kaynak: veri.kaynak, atiflar: veri.atiflar, kesildi: veri.kesildi, noktalar: veri.noktalar });
+}
+
+async function aisAra(istek, env, depo) {
+  const url = new URL(istek.url);
+  const q = metinVeya(url.searchParams.get("q") || "", 40);
+  if (!q || q.length < 2) hata(400, "Arama en az 2 karakter olmalı.");
+  let around = null;
+  const a = url.searchParams.get("around");
+  if (a) {
+    const [lat, lon] = a.split(",").map(Number);
+    if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180) || a.split(",").length !== 2) hata(400, "around biçimi: lat,lon");
+    around = { lat: Math.round(lat * 10) / 10, lon: Math.round(lon * 10) / 10 }; // önbellek için 0,1°
+  }
+  const sonuc = (h) => {
+    const g = gemiKaydi(h);
+    return g && { mmsi: g.mmsi, ad: g.ad, tip: g.tip, tip_grubu: g.tip_grubu, lat: g.lat, lon: g.lon,
+      yakin: metinVeya(h.yakin, 60), son_gorulme: g.son_gorulme, kaynak: g.kaynak };
+  };
+  if (url.searchParams.get("ornek") === "1") {
+    const k = q.toLocaleUpperCase("tr");
+    const s = ornekGemiler().filter((g) => (g.ad || "").includes(k) || String(g.mmsi).startsWith(q)).map((g) => sonuc({ ...g, nav_durum: g.nav_durum, son_gorulme: g.son_gorulme, yakin: "Bodrum, Türkiye" }));
+    return json({ surum: 1, kaynak: "ornek (gerçek değil)", atiflar: ["Örnek veri (gerçek değil)"], sonuclar: s.slice(0, 50) });
+  }
+  const { veri } = await aisKatmani(istek, env, depo, {
+    anahtar: `a:${q.toLowerCase()}:${around ? `${around.lat},${around.lon}` : ""}`, ttlMs: 30_000,
+    kaynaktan: async (s) => {
+      const d = await s.ara(q, around);
+      const sonuclar = d.ham.map(sonuc).filter(izinli(env)).slice(0, 50);
+      return { kaynak: s.kaynak, atiflar: atiflarBul(new Set(sonuclar.map((x) => x.kaynak))), sonuclar };
+    },
+  });
+  return json({ surum: 1, kaynak: veri.kaynak, atiflar: veri.atiflar, sonuclar: veri.sonuclar });
 }
 
 // ---------- Yönetici uç noktaları (Authorization: Bearer <ADMIN_TOKEN>) ----------
@@ -388,6 +496,7 @@ const YOLLAR = {
   "POST /v1/bildir": bildir,
   "POST /v1/faydali": faydali,
   "GET /v1/ais": ais,
+  "GET /v1/ais/ara": aisAra,
 };
 const YONETIM = {
   "POST /v1/yonetim/geri-yukle": yGeriYukle,
@@ -402,6 +511,12 @@ async function yonlendir(istek, env, ctx) {
   if (pathname === "/v1/saglik") {
     if (istek.method !== "GET" && istek.method !== "HEAD") return hataYaniti(405, "Bu yöntem desteklenmiyor.");
     return json({ ok: true });
+  }
+  const aisM = /^\/v1\/ais\/(gemi|iz)\/([^/]+)$/.exec(pathname);
+  if (aisM) {
+    if (istek.method !== "GET") return hataYaniti(405, "Bu yöntem desteklenmiyor.");
+    ortamiDenetle(env);
+    return (aisM[1] === "gemi" ? aisGemi : aisIz)(istek, env, depoIstemcisi(env), aisM[2]);
   }
   const anahtar = `${istek.method} ${pathname}`;
   let isleyici = YOLLAR[anahtar];
