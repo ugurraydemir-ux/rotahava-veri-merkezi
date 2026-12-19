@@ -62,6 +62,12 @@ Uygulama ──► Cloudflare Worker ──► içerik süzgeci (Workers AI)
 - Veriler Cloudflare (ABD) ve GitHub (ABD) sunucularında işlenir; üyeler gönderim sırasında
   yurt dışına aktarıma açık rıza verir.
 
+## AIS gemi izleme
+
+Worker ayrıca `GET /v1/ais` uç noktasını sunar (uygulamadaki "AIS ekranı"). AIS verisi bu depoya yazılmaz ve
+kalıcı saklanmaz; yalnızca kısa süreli önbellekten aktarılır. Canlı kaynak bağlanınca uygulamada
+"AIS verisi: <sağlayıcı>" atfı gösterilir. Ayrıntı: [`worker/KURULUM.md`](worker/KURULUM.md).
+
 ## Lisans
 
 - **Katkılar / veriler** (`kayitlar/`, `foto/`): [CC BY 4.0](LICENSE-VERI.md) — atıf:

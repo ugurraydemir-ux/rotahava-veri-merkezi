@@ -12,6 +12,7 @@ const yanit = (veri, durum = 200) =>
 export class VeriDeposu {
   constructor(state) {
     this.storage = state.storage;
+    this.aisKaro = new Map(); // AIS karo önbelleği: yalnız bellekte (yazma maliyeti yok), 60 sn
   }
 
   async fetch(istek) {
@@ -115,6 +116,24 @@ export class VeriDeposu {
     k.faydali = liste.length;
     await this.storage.put(`k:${id}`, k);
     return { faydali: liste.length, benim };
+  }
+
+  // ---------- AIS: hız sınırı + karo önbelleği tek çağrıda ----------
+  async _aisAl({ gun, sayac, limit, anahtarlar, simdi }) {
+    const s = await this._sinir({ gun, sayaclar: [[sayac, limit]] });
+    if (!s.ok) return { ok: false };
+    const karolar = {};
+    for (const k of anahtarlar) {
+      const v = this.aisKaro.get(k);
+      if (v && v.bitis > simdi) karolar[k] = v.gemiler;
+    }
+    return { ok: true, karolar };
+  }
+
+  async _aisKoy({ karolar, bitis }) {
+    if (this.aisKaro.size > 5000) for (const [k, v] of this.aisKaro) if (v.bitis < Date.now()) this.aisKaro.delete(k);
+    for (const [k, gemiler] of Object.entries(karolar)) this.aisKaro.set(k, { bitis, gemiler });
+    return { ok: true };
   }
 
   // ---------- hız sınırı ----------

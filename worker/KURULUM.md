@@ -190,6 +190,20 @@ Bu adres gizli değildir; **token ve HMAC anahtarı ise asla paylaşılmaz**.
 - **GitHub API:** saatte 5.000 istek (bir kayıt ≈ 6–8 istek).
 - **Workers AI:** günde 10.000 neuron.
 
+## AIS gemi izleme (GET /v1/ais)
+
+- **Durum:** canlı AIS veri kaynağı henüz seçilmedi; uç nokta `503 ais_kaynak_yok` döner.
+  Kaynak seçilince `src/ais.js` içindeki `SAGLAYICILAR` listesine bir bağdaştırıcı eklenir ve
+  `wrangler.toml` `[vars]` bölümüne `AIS_SAGLAYICI = "<ad>"` yazılır (anahtarı `wrangler secret put` ile).
+  Uygulamanın kullandığı yanıt biçimi değişmez.
+- **Deneme verisi:** `?ornek=1` eklenirse Bodrum çevresinde 20 sahte gemi döner (MMSI 999… ile başlar, gerçek değil;
+  hareketli olanlar 10 dakikalık döngüyle ilerler). Örnek: `/v1/ais?bbox=36.6,26.9,37.3,27.9&ornek=1`.
+- **Kredi tasarrufu:** istenen bölge 0,5°'lik karolara bölünür; her karo 60 sn önbellekte tutulur
+  (Durable Object belleğinde, yazma maliyeti yok). Eksik karolar sağlayıcıdan **tek istekle** alınır.
+- 30 dakikadan eski konumlar gösterilmez; yanıt başına en fazla 1.500 gemi. IP başına günde 3.000 istek
+  (~10 sn'de bir yenilemeyle ~8 saat).
+- AIS verisi depoya yazılmaz, kalıcı saklanmaz. Atıf (canlı veri gelince uygulamada): "AIS verisi: <sağlayıcı adı>".
+
 ## Sık sorulanlar
 
 - **Güncelleme nasıl yapılır?** Kod değişince `worker` klasöründe `npx wrangler deploy` yeter.
@@ -215,6 +229,7 @@ Bu adres gizli değildir; **token ve HMAC anahtarı ise asla paylaşılmaz**.
 | `POST /v1/bildir` | `{"kayit_id","neden","aciklama","cihaz_anahtari"?}` | `202 {"durum":"alindi"}`, `404` |
 | `POST /v1/faydali` | `{"kayit_id","cihaz_anahtari"}` | `200 {"faydali":n,"benim":bool}` (aç/kapa) |
 | `GET /v1/saglik` | — | `200 {"ok":true}` |
+| `GET /v1/ais?bbox=minLat,minLon,maxLat,maxLon[&ornek=1]` | — (bbox en fazla 4°×4°, Ege/Akdeniz/Marmara/Karadeniz) | `200 {"surum":1,"guncelleme","kaynak","durum":"canli"\|"toplaniyor","gemiler":[…]}`, `400`, `429`, `502 {"kod":"ais_kaynak_hatasi"}`, `503 {"hata":"AIS veri kaynağı tanımlı değil","kod":"ais_kaynak_yok"}` |
 | `/v1/yonetim/*` | `Authorization: Bearer <ADMIN_TOKEN>` | `geri-yukle`, `sil`, `gizliler`, `ice-aktar` |
 
 Kayıt biçimi: `{"id","lat","lon","koy_adi","derinlik_m"(null olabilir),"dip"([] olabilir),"tutuculuk",

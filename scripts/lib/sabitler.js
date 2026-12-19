@@ -22,6 +22,7 @@ export const SINIR = {
   bildirIpGunluk: 20,
   faydaliIpGunluk: 300,
   kayitSilIpGunluk: 50,
+  aisIpGunluk: 3000, // AIS ekranı ~10 sn'de bir yeniler: ~8 saatlik kullanım
 };
 
 // Açık arşiv deposu (fotoğraf adresleri: raw.githubusercontent.com/<depo>/main/foto/...)

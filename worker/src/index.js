@@ -10,6 +10,9 @@ import { GitHub } from "./github.js";
 import { gonderiDenetle } from "./moderasyon.js";
 import { VeriDeposu, depoIstemcisi } from "./depo.js";
 import { bildirimBasligi, bildirimGovdesi } from "./pr-govde.js";
+import {
+  aisBboxDogrula, gemileriSec, aisYaniti, ornekGemiler, aisSaglayicisi, karolar, onbellekliGemiler, KARO_SURE_MS,
+} from "./ais.js";
 import { fotoSorunu } from "../../scripts/lib/gorsel.js";
 import {
   icKayitOlustur, dosyaKaydi, apiKaydi, kayitYolu, kayitDosyasiDogrula,
@@ -260,6 +263,45 @@ async function faydali(istek, env, depo) {
   return json({ faydali: r.faydali, benim: r.benim });
 }
 
+// ---------- GET /v1/ais?bbox=minLat,minLon,maxLat,maxLon[&ornek=1] ----------
+// Sağlayıcı tanımlı değilse 503 ais_kaynak_yok. ?ornek=1 → Bodrum çevresinde 20 sahte gemi (MMSI 999…).
+// Canlı yolda: IP sınırı ve 0,5° karo önbelleği DO'da tek çağrıda; eksik karolar sağlayıcıdan tek istekle.
+async function ais(istek, env, depo) {
+  const url = new URL(istek.url);
+  const b = aisBboxDogrula(url.searchParams.get("bbox"));
+  if (b.hata) hata(400, b.hata);
+  const simdi = Date.now();
+  const ornek = url.searchParams.get("ornek") === "1";
+  const saglayici = ornek ? null : aisSaglayicisi(env);
+  if (!ornek && !saglayici)
+    throw new IstekHatasi(503, "AIS veri kaynağı tanımlı değil", undefined, { kod: "ais_kaynak_yok" });
+  const anahtarlar = ornek ? [] : karolar(b.bbox).map((k) => `${env.AIS_SAGLAYICI}:${k}`);
+  const r = await depo("aisAl", {
+    gun: gunDamgasi(), sayac: `ais:${await ipAnahtari(env, istek)}`, limit: SINIR.aisIpGunluk, anahtarlar, simdi,
+  });
+  if (!r.ok)
+    throw new IstekHatasi(429, "Günlük sınıra ulaştınız. Lütfen yarın tekrar deneyin.", {
+      "Retry-After": String(geceYarisinaSaniye()),
+    });
+  if (ornek) return json(aisYaniti(gemileriSec(ornekGemiler(simdi), b.bbox, simdi), "canli", simdi, "ornek (gerçek değil)"));
+
+  const onek = `${env.AIS_SAGLAYICI}:`;
+  const onbellek = {
+    al: async () => Object.fromEntries(Object.entries(r.karolar).map(([k, v]) => [k.slice(onek.length), v])),
+    koy: (k) => depo("aisKoy", {
+      karolar: Object.fromEntries(Object.entries(k).map(([a, v]) => [onek + a, v])), bitis: simdi + KARO_SURE_MS,
+    }),
+  };
+  let gemiler;
+  try {
+    gemiler = await onbellekliGemiler(saglayici, b.bbox, onbellek, simdi);
+  } catch (e) {
+    console.error("ais sağlayıcı:", e?.name);
+    throw new IstekHatasi(502, "AIS verisi şu an alınamıyor. Lütfen biraz sonra tekrar deneyin.", undefined, { kod: "ais_kaynak_hatasi" });
+  }
+  return json(aisYaniti(gemiler, "canli", simdi, saglayici.kaynak));
+}
+
 // ---------- Yönetici uç noktaları (Authorization: Bearer <ADMIN_TOKEN>) ----------
 function yoneticiMi(istek, env) {
   const beklenen = env.ADMIN_TOKEN || "";
@@ -345,6 +387,7 @@ const YOLLAR = {
   "POST /v1/sil": uyeSil,
   "POST /v1/bildir": bildir,
   "POST /v1/faydali": faydali,
+  "GET /v1/ais": ais,
 };
 const YONETIM = {
   "POST /v1/yonetim/geri-yukle": yGeriYukle,
