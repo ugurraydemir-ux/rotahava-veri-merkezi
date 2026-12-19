@@ -20,7 +20,12 @@ export const SINIR = {
   ipGunluk: 30, // IP özeti başına günlük gönderi
   silIpGunluk: 5,
   bildirIpGunluk: 20,
+  faydaliIpGunluk: 300,
+  kayitSilIpGunluk: 50,
 };
+
+// Açık arşiv deposu (fotoğraf adresleri: raw.githubusercontent.com/<depo>/main/foto/...)
+export const YAYIN_DEPO = "ugurraydemir-ux/rotahava-veri-merkezi";
 
 export const KAYIT_ID_RE = /^\d{8}-[0-9a-f]{8}$/;
 export const UYE_KODU_RE = /^[0-9a-f]{16}$/; // 64 bit; yayında yalnızca ilk 6 hane görünür
@@ -30,12 +35,9 @@ export const YASAK_ANAHTAR_RE =
   /(cihaz|anahtar|^ip$|^ip_|_ip$|ip_?adres|e_?mail|e_?posta|^mail$|telefon|phone|^tel$|^ad_?soyad$|^isim$)/i;
 
 export const ETIKET = {
-  onay: "onay-bekliyor",
-  silme: "silme-talebi",
   bildirim: "bildirim",
-  otomatik: "otomatik-onay", // 2 dakika sonra Worker cron'u birleştirir
-  elle: "elle-kontrol", // otomatik denetim emin olamadı; moderatör bakmalı
 };
 
-export const OTOMATIK_ONAY_BEKLEME_MS = 2 * 60 * 1000;
-export const CRON_MAX_BIRLESTIRME = 10; // ücretsiz plan: çağrı başına ≤50 alt istek
+// Bildirimle otomatik gizleme: bu kadar farklı kişi bildirirse kayıt gizlenir.
+// "kisisel_veri" nedeni tek bildirimde gizler (KVKK).
+export const GIZLEME_ESIGI = 3;

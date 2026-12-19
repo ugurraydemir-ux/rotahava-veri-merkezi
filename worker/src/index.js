@@ -1,22 +1,29 @@
-// RotaHava Veri Merkezi — Cloudflare Worker
-// Uç noktalar: POST /v1/koy-kaydi, POST /v1/sil, POST /v1/bildir, GET /v1/saglik
-// KVKK: cihaz_anahtari ve IP adresi hiçbir yere yazılmaz; yalnızca HMAC özetleri kullanılır.
-import { koyKaydiDogrula, silDogrula, bildirDogrula, IstekHatasi } from "./dogrulama.js";
+// RotaHava Veri Merkezi — Cloudflare Worker (v2: anında yayın, onay yok)
+// Canlı veri: Durable Object (VeriDeposu). Açık arşiv: fotoğraf ve kayıt dosyaları doğrudan
+// açık deponun main dalına commit'lenir. Gizlenen kayıtlar gizli depoya (gizlenen/<id>/) taşınır.
+// KVKK: cihaz_anahtari ve IP hiçbir yere yazılmaz; uye_kodu (16 hex) asla dışarı verilmez.
+import {
+  koyKaydiDogrula, silDogrula, bildirDogrula, kayitVeCihazDogrula, IstekHatasi,
+} from "./dogrulama.js";
 import { uyeKodu, ipOzeti, gunDamgasi, tarihDamgasi, kayitIdUret, geceYarisinaSaniye } from "./kimlik.js";
 import { GitHub } from "./github.js";
-import { gonderiDenetle, MODEL } from "./moderasyon.js";
-import { kayitDosyasiOlustur, kayitYolu, uyeEtiketi } from "../../scripts/lib/kayit.js";
+import { gonderiDenetle } from "./moderasyon.js";
+import { VeriDeposu, depoIstemcisi } from "./depo.js";
+import { bildirimBasligi, bildirimGovdesi } from "./pr-govde.js";
+import { fotoSorunu } from "../../scripts/lib/gorsel.js";
 import {
-  gonderiBasligi, gonderiGovdesi, silmeGovdesi, bildirimBasligi, bildirimGovdesi, uyeIsareti,
-} from "./pr-govde.js";
+  icKayitOlustur, dosyaKaydi, apiKaydi, kayitYolu, kayitDosyasiDogrula,
+} from "../../scripts/lib/kayit.js";
 import {
-  MAX_GOVDE_BAYT, SINIR, ETIKET, OTOMATIK_ONAY_BEKLEME_MS, CRON_MAX_BIRLESTIRME,
+  MAX_GOVDE_BAYT, SINIR, ETIKET, GIZLEME_ESIGI, KAYIT_ID_RE, UYE_KODU_RE,
 } from "../../scripts/lib/sabitler.js";
+
+export { VeriDeposu };
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
   "Access-Control-Max-Age": "86400",
 };
 
@@ -27,59 +34,103 @@ function json(veri, durum = 200, ek = {}) {
   });
 }
 const hataYaniti = (durum, mesaj, ek, ekVeri) => json({ hata: mesaj, ...ekVeri }, durum, ek);
+const hata = (durum, mesaj) => {
+  throw new IstekHatasi(durum, mesaj);
+};
 
 async function govdeOku(istek) {
   const beyan = Number(istek.headers.get("Content-Length") || 0);
-  if (beyan > MAX_GOVDE_BAYT) throw new IstekHatasi(413, "İstek çok büyük.");
+  if (beyan > MAX_GOVDE_BAYT) hata(413, "İstek çok büyük.");
   const bayt = await istek.arrayBuffer();
-  if (bayt.byteLength > MAX_GOVDE_BAYT) throw new IstekHatasi(413, "İstek çok büyük.");
+  if (bayt.byteLength > MAX_GOVDE_BAYT) hata(413, "İstek çok büyük.");
   try {
     return JSON.parse(new TextDecoder().decode(bayt));
   } catch {
-    throw new IstekHatasi(400, "Geçersiz JSON.");
+    return hata(400, "Geçersiz JSON.");
   }
 }
 
 function ortamiDenetle(env) {
-  if (!env.GITHUB_TOKEN || !env.HMAC_SECRET || !env.RATE || !env.ONAY_REPO || !env.YAYIN_REPO)
-    throw new IstekHatasi(500, "Sunucu yapılandırması eksik.");
+  if (!env.GITHUB_TOKEN || !env.HMAC_SECRET || !env.DEPO || !env.ONAY_REPO || !env.YAYIN_REPO)
+    hata(500, "Sunucu yapılandırması eksik.");
 }
 
 const istemciIp = (istek) => istek.headers.get("CF-Connecting-IP") || "yerel";
+const yayinGH = (env) => new GitHub({ token: env.GITHUB_TOKEN, depo: env.YAYIN_REPO });
+const onayGH = (env) => new GitHub({ token: env.GITHUB_TOKEN, depo: env.ONAY_REPO });
+const dosyaAdi = (yol) => yol.split("/").at(-1);
+const turu = (yol) => (yol.endsWith(".jpg") ? "jpeg" : "webp");
 
-/** Sayaçları okur; biri dolmuşsa 429 fırlatır, değilse hepsini birer artırır. */
-async function sinirUygula(kv, sayaclar) {
-  const degerler = await Promise.all(sayaclar.map(([a]) => kv.get(a)));
-  sayaclar.forEach(([, limit], i) => {
-    if (parseInt(degerler[i] || "0", 10) >= limit)
-      throw new IstekHatasi(429, "Günlük gönderim sınırına ulaştınız. Lütfen yarın tekrar deneyin.", {
-        "Retry-After": String(geceYarisinaSaniye()),
-      });
-  });
-  await Promise.all(
-    sayaclar.map(([a], i) => kv.put(a, String(parseInt(degerler[i] || "0", 10) + 1), { expirationTtl: 86400 })),
-  );
+/** Günlük sayaçlar (DO içinde). Biri doluysa 429. */
+async function sinirUygula(depo, sayaclar) {
+  const r = await depo("sinir", { gun: gunDamgasi(), sayaclar });
+  if (!r.ok)
+    throw new IstekHatasi(429, "Günlük sınıra ulaştınız. Lütfen yarın tekrar deneyin.", {
+      "Retry-After": String(geceYarisinaSaniye()),
+    });
 }
 
-// Tüm PR, dal ve Issue'lar GİZLİ onay deposunda (ONAY_REPO) açılır.
-// Açık yayın deposu (YAYIN_REPO) yalnızca silme taramasında okunur; Worker oraya yazmaz.
-const onayGH = (env) => new GitHub({ token: env.GITHUB_TOKEN, depo: env.ONAY_REPO });
-const yayinGH = (env) => new GitHub({ token: env.GITHUB_TOKEN, depo: env.YAYIN_REPO });
-const anaDal = (env) => env.GITHUB_BRANCH || "main";
+async function ipAnahtari(env, istek) {
+  return ipOzeti(env.HMAC_SECRET, istemciIp(istek), gunDamgasi());
+}
+
+// ---------- Önbellek (Cache API; workers.dev'de etkisizdir, özel alan adında çalışır) ----------
+const LISTE_YOLU = "/v1/kayitlar";
+async function onbellekSil(istek) {
+  try {
+    await caches.default.delete(new Request(new URL(LISTE_YOLU, istek.url).toString()));
+  } catch {
+    /* önbellek yok */
+  }
+}
+
+// ---------- Arşiv (GitHub) işlemleri ----------
+const kayitDosyasi = (k) => ({
+  yol: kayitYolu(k.id, k.lat, k.lon),
+  icerik: JSON.stringify(dosyaKaydi(k), null, 2) + "\n",
+  kodlama: "utf-8",
+});
+const arsivYollari = (k) => [kayitYolu(k.id, k.lat, k.lon), ...k.fotolar];
+const gizliYollar = (k) => [`gizlenen/${k.id}/kayit.json`, ...k.fotolar.map((f) => `gizlenen/${k.id}/${dosyaAdi(f)}`)];
+
+/** Kayıtları açık arşivden (ve gizliyse gizli depodan) siler. */
+async function arsivdenKaldir(env, kayitlar, mesaj) {
+  if (!kayitlar.length) return;
+  await yayinGH(env).dogrudanCommit({
+    mesaj, dosyalar: kayitlar.flatMap(arsivYollari).map((yol) => ({ yol, sil: true })),
+  });
+  const gizliler = kayitlar.filter((k) => k.gizli);
+  if (gizliler.length)
+    await onayGH(env).dogrudanCommit({
+      mesaj, dosyalar: gizliler.flatMap(gizliYollar).map((yol) => ({ yol, sil: true })),
+    });
+}
+
+/** Kaydı açık arşivden kaldırıp bir kopyasını gizli depoya (gizlenen/<id>/) taşır. */
+async function gizle(env, k, neden) {
+  const yayin = yayinGH(env);
+  const fotolar = [];
+  for (const f of k.fotolar) {
+    const b64 = await yayin.dosyaBase64(f);
+    if (b64) fotolar.push({ yol: `gizlenen/${k.id}/${dosyaAdi(f)}`, icerik: b64, kodlama: "base64" });
+  }
+  const kopya = { ...dosyaKaydi(k), gizlenme: { tarih: tarihDamgasi(), neden } };
+  await onayGH(env).dogrudanCommit({
+    mesaj: `Gizlendi: ${k.id}`,
+    dosyalar: [{ yol: `gizlenen/${k.id}/kayit.json`, icerik: JSON.stringify(kopya, null, 2) + "\n", kodlama: "utf-8" }, ...fotolar],
+  });
+  await yayin.dogrudanCommit({ mesaj: `Gizlendi: ${k.id}`, dosyalar: arsivYollari(k).map((yol) => ({ yol, sil: true })) });
+}
 
 // ---------- POST /v1/koy-kaydi ----------
-async function koyKaydi(istek, env) {
+async function koyKaydi(istek, env, depo) {
   const g = await govdeOku(istek);
   const { veri, cihazAnahtari, fotolar } = koyKaydiDogrula(g);
   const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
-  const gun = gunDamgasi();
-  const ipH = await ipOzeti(env.HMAC_SECRET, istemciIp(istek), gun);
-  await sinirUygula(env.RATE, [
-    [`ip:${ipH}:${gun}`, SINIR.ipGunluk],
-    [`u:${kod}:${gun}`, SINIR.uyeGunluk],
-  ]);
+  const ipH = await ipAnahtari(env, istek);
+  await sinirUygula(depo, [[`ip:${ipH}`, SINIR.ipGunluk], [`u:${kod}`, SINIR.uyeGunluk]]);
 
-  // Otomatik içerik denetimi. Uygunsuzsa hiçbir şey saklanmaz, PR açılmaz.
+  // Kesin ret süzgeci. Uygunsuzsa hiçbir şey saklanmaz.
   const denetim = await gonderiDenetle(env.AI, { fotolar, metinler: [veri.koy_adi, veri.notlar] });
   if (denetim.karar === "ret-gorsel")
     throw new IstekHatasi(422, "Uygunsuz görsel reddedildi", undefined, { kod: "uygunsuz_gorsel", neden: denetim.neden });
@@ -87,237 +138,246 @@ async function koyKaydi(istek, env) {
     throw new IstekHatasi(422, "Uygunsuz metin reddedildi", undefined, { kod: "uygunsuz_metin", neden: denetim.neden });
 
   const id = kayitIdUret();
-  const kayit = kayitDosyasiOlustur(veri, {
+  const kayit = icKayitOlustur(veri, {
     id, uyeKodu: kod, olusturma: tarihDamgasi(), fotoTurleri: fotolar.map((f) => f.tur),
+    denetlenemedi: denetim.denetlenemedi,
   });
-  const yol = kayitYolu(id, kayit.lat, kayit.lon);
-  const dosyalar = [
-    { yol, icerik: JSON.stringify(kayit, null, 2) + "\n", kodlama: "utf-8" },
-    ...fotolar.map((f, i) => ({ yol: kayit.fotolar[i], icerik: f.b64, kodlama: "base64" })),
-  ];
-
-  const gh = onayGH(env);
-  const dal = `gonderi/${id}`;
-  const taban = await gh.dalDurumu(anaDal(env));
-  const baslik = gonderiBasligi(kayit);
-  const { commitSha } = await gh.cokluCommit({ taban, dal, mesaj: baslik, dosyalar });
-  const pr = await gh.prAc({
-    baslik,
-    dal,
-    taban: anaDal(env),
-    govde: gonderiGovdesi({ kayit, kayitYolu: yol, depo: env.ONAY_REPO, commitSha, denetim, model: MODEL }),
+  // Önce arşiv (fotoğraf adresleri hemen çalışsın), sonra canlı depo.
+  await yayinGH(env).dogrudanCommit({
+    mesaj: `Yeni kayıt: ${id}`,
+    dosyalar: [kayitDosyasi(kayit), ...fotolar.map((f, i) => ({ yol: kayit.fotolar[i], icerik: f.b64, kodlama: "base64" }))],
   });
-  await gh.etiketEkle(pr.number, [ETIKET.onay, denetim.karar === "otomatik" ? ETIKET.otomatik : ETIKET.elle]);
-  return json({ kayit_id: id, durum: "onay-bekliyor" }, 202);
+  await depo("ekle", { kayit });
+  await onbellekSil(istek);
+  return json({ kayit_id: id, durum: "yayinda", kayit: apiKaydi(kayit, env.YAYIN_REPO) }, 201);
 }
 
-// ---------- POST /v1/sil ----------
-const KAYIT_DOSYA_RE = /^kayitlar\/[^/]+\/(\d{8}-[0-9a-f]{8})\.json$/;
-const MAX_BLOB_OKUMA = 40; // Workers alt istek sınırı için
+// ---------- GET /v1/kayitlar ----------
+const RAD = Math.PI / 180;
+function mesafeM(lat1, lon1, lat2, lon2) {
+  const a = Math.sin(((lat2 - lat1) * RAD) / 2) ** 2 +
+    Math.cos(lat1 * RAD) * Math.cos(lat2 * RAD) * Math.sin(((lon2 - lon1) * RAD) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(a));
+}
 
-/** Yayındaki index.json'dan id → "Üye #xxxxxx" haritası (ön eleme için). */
-async function yayindakiEtiketler(env) {
-  if (!env.YAYIN_URL) return null;
+async function kayitlar(istek, env, depo, ctx) {
+  const url = new URL(istek.url);
+  const q = ["lat", "lon", "r"].map((a) => url.searchParams.get(a));
+  let filtre = null;
+  if (q.some((x) => x !== null)) {
+    const [lat, lon, r] = q.map(Number);
+    if (q.some((x) => x === null || x === "") || ![lat, lon, r].every(Number.isFinite) ||
+        Math.abs(lat) > 90 || Math.abs(lon) > 180 || r <= 0 || r > 500_000)
+      hata(400, "lat, lon ve r (metre, en fazla 500000) birlikte ve geçerli olmalı.");
+    filtre = { lat, lon, r };
+  }
+
+  let onbellek = null;
   try {
-    const y = await fetch(env.YAYIN_URL, { headers: { "Cache-Control": "no-cache" } });
-    if (!y.ok) return null;
-    const veri = await y.json();
-    return new Map((veri.kayitlar || []).map((k) => [k.id, k.uye]));
+    onbellek = caches.default;
+    const v = await onbellek.match(istek);
+    if (v) return v;
   } catch {
-    return null;
+    onbellek = null;
   }
+
+  const { kayitlar: liste } = await depo("listele", {});
+  const secilen = liste
+    .filter((k) => !k.gizli && (!filtre || mesafeM(filtre.lat, filtre.lon, k.lat, k.lon) <= filtre.r))
+    .sort((a, b) => (a.id < b.id ? 1 : -1))
+    .map((k) => apiKaydi(k, env.YAYIN_REPO));
+  const y = json(
+    { surum: 2, olusturma: new Date().toISOString(), kayitlar: secilen },
+    200,
+    { "Cache-Control": "public, max-age=60" },
+  );
+  if (onbellek && ctx?.waitUntil) ctx.waitUntil(onbellek.put(istek, y.clone()).catch(() => {}));
+  return y;
 }
 
-const kayitGirdileri = (girdiler) =>
-  girdiler
-    .filter((e) => e.type === "blob" && KAYIT_DOSYA_RE.test(e.path))
-    .map((e) => ({ yol: e.path, id: KAYIT_DOSYA_RE.exec(e.path)[1], sha: e.sha }));
-
-async function sil(istek, env) {
-  const g = await govdeOku(istek);
-  const { cihazAnahtari } = silDogrula(g);
+// ---------- POST /v1/kayit-sil ----------
+async function kayitSil(istek, env, depo) {
+  const { kayit_id, cihazAnahtari } = kayitVeCihazDogrula(await govdeOku(istek));
   const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
-  const gun = gunDamgasi();
-  const ipH = await ipOzeti(env.HMAC_SECRET, istemciIp(istek), gun);
-  await sinirUygula(env.RATE, [[`sil:${ipH}:${gun}`, SINIR.silIpGunluk]]);
+  await sinirUygula(depo, [[`ks:${await ipAnahtari(env, istek)}`, SINIR.kayitSilIpGunluk]]);
+  const { kayit } = await depo("getir", { id: kayit_id });
+  if (!kayit) hata(404, "Kayıt bulunamadı.");
+  if (kayit.uye_kodu !== kod) hata(403, "Bu kayıt size ait değil");
+  await arsivdenKaldir(env, [kayit], `Kayıt silindi: ${kayit_id}`);
+  await depo("sil", { id: kayit_id, uyeKodu: kod });
+  await onbellekSil(istek);
+  return json({ durum: "silindi" });
+}
 
-  const gh = onayGH(env);
-  const isaret = uyeIsareti(kod);
-
-  // 1) Onay deposundaki açık PR'lar: zaten açık silme talebi varsa yenisini açma;
-  //    bu üyenin bekleyen gönderilerini kapat ve dallarını sil.
-  const prler = await gh.acikPrler();
-  if (prler.some((p) => p.head?.ref?.startsWith("silme/") && (p.body || "").includes(isaret)))
-    return json({ durum: "silme-onay-bekliyor" }, 202);
-  const kapatilan = [];
-  for (const p of prler) {
-    if (!p.head?.ref?.startsWith("gonderi/") || !(p.body || "").includes(isaret)) continue;
-    await gh.yorumYaz(p.number, "Üye silme talebinde bulundu; gönderi otomatik olarak kapatıldı.");
-    await gh.prKapat(p.number);
-    await gh.dalSil(p.head.ref).catch(() => {});
-    kapatilan.push(p.number);
-  }
-
-  // 2) Onay deposu main (onaylı her şeyin aynası) + yayın deposu main taranır.
-  const taban = await gh.dalDurumu(anaDal(env));
-  const onayAgaci = (await gh.agacListesi(taban.agacSha)).girdiler;
-  let yayinAgaci = [];
-  const ygh = yayinGH(env);
-  try {
-    yayinAgaci = (await ygh.agacListesi((await ygh.dalDurumu(anaDal(env))).agacSha)).girdiler;
-  } catch (e) {
-    if (!e.githubDurum) throw e;
-    console.error("yayın deposu okunamadı:", e.message);
-  }
-
-  const adaylar = new Map(); // id → { onay?, yayin? }
-  for (const k of kayitGirdileri(onayAgaci)) adaylar.set(k.id, { ...adaylar.get(k.id), onay: k });
-  for (const k of kayitGirdileri(yayinAgaci)) adaylar.set(k.id, { ...adaylar.get(k.id), yayin: k });
-
-  // index.json'daki 6 haneli etiket ön eleme yapar; kesin eşleşme dosyadaki 16 haneli uye_kodu ile.
-  const yayindaki = await yayindakiEtiketler(env);
-  const etiket = uyeEtiketi(kod);
-  const okunacak = [...adaylar].filter(([id]) => !yayindaki || !yayindaki.has(id) || yayindaki.get(id) === etiket);
-  if (okunacak.length > MAX_BLOB_OKUMA)
-    throw new IstekHatasi(503, "Silme talebi şu an işlenemedi. Lütfen birkaç dakika sonra tekrar deneyin.");
-
-  const eslesen = [];
-  for (const [id, a] of okunacak) {
-    try {
-      const metin = a.onay ? await gh.blobMetni(a.onay.sha) : await ygh.blobMetni(a.yayin.sha);
-      if (JSON.parse(metin).uye_kodu === kod) eslesen.push({ id, ...a });
-    } catch (e) {
-      if (e.githubDurum) throw e;
-    }
-  }
-
-  if (eslesen.length === 0)
-    return json({ durum: kapatilan.length ? "bekleyen-gonderiler-kapatildi" : "kayit-yok" }, 202);
-
-  // 3) Onay deposunda silme PR'ı. Yalnızca yayında kalmış dosyalar, PR birleşince
-  //    aktar.yml'nin ayna (mirror) eşitlemesiyle yayından da silinir.
-  const silinecek = [];
-  const yalnizYayinda = [];
-  for (const k of eslesen) {
-    if (k.onay) {
-      silinecek.push(k.onay.yol);
-      for (const e of onayAgaci) if (e.type === "blob" && e.path.startsWith(`foto/${k.id}-`)) silinecek.push(e.path);
-    } else {
-      yalnizYayinda.push(k.yayin.yol);
-      for (const e of yayinAgaci) if (e.type === "blob" && e.path.startsWith(`foto/${k.id}-`)) yalnizYayinda.push(e.path);
-    }
-  }
-  const dal = `silme/${kayitIdUret()}`;
-  const baslik = `Silme talebi: ${etiket} (${eslesen.length} kayıt)`;
-  await gh.cokluCommit({ taban, dal, mesaj: baslik, dosyalar: silinecek.map((yol) => ({ yol, sil: true })) });
-  const pr = await gh.prAc({
-    baslik,
-    dal,
-    taban: anaDal(env),
-    govde: silmeGovdesi({
-      uyeKodu: kod,
-      kayitlar: eslesen.map((k) => k.id),
-      silinenDosyalar: silinecek,
-      yalnizYayinda,
-      kapatilanPrler: kapatilan,
-    }),
-  });
-  await gh.etiketEkle(pr.number, [ETIKET.silme]);
-  return json({ durum: "silme-onay-bekliyor", kayit_sayisi: eslesen.length }, 202);
+// ---------- POST /v1/sil (üyenin tüm kayıtları) ----------
+async function uyeSil(istek, env, depo) {
+  const { cihazAnahtari } = silDogrula(await govdeOku(istek));
+  const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
+  await sinirUygula(depo, [[`sil:${await ipAnahtari(env, istek)}`, SINIR.silIpGunluk]]);
+  const { kayitlar: liste } = await depo("uyeKayitlari", { uyeKodu: kod });
+  await arsivdenKaldir(env, liste, `Üye verileri silindi (${liste.length} kayıt)`);
+  const { kayitlar: silinen } = await depo("uyeSil", { uyeKodu: kod });
+  await onbellekSil(istek);
+  return json({ durum: "silindi", adet: silinen.length });
 }
 
 // ---------- POST /v1/bildir ----------
-async function bildir(istek, env) {
-  const g = await govdeOku(istek);
-  const b = bildirDogrula(g);
-  const gun = gunDamgasi();
-  const ipH = await ipOzeti(env.HMAC_SECRET, istemciIp(istek), gun);
-  await sinirUygula(env.RATE, [[`bildir:${ipH}:${gun}`, SINIR.bildirIpGunluk]]);
-  await onayGH(env).issueAc({ baslik: bildirimBasligi(b), govde: bildirimGovdesi(b), etiketler: [ETIKET.bildirim] });
+async function bildir(istek, env, depo) {
+  const b = bildirDogrula(await govdeOku(istek));
+  const ipH = await ipAnahtari(env, istek);
+  await sinirUygula(depo, [[`bildir:${ipH}`, SINIR.bildirIpGunluk]]);
+  const bildiren = b.cihazAnahtari ? `u:${await uyeKodu(env.HMAC_SECRET, b.cihazAnahtari)}` : `ip:${ipH}`;
+  const r = await depo("bildir", {
+    id: b.kayit_id, bildiren, esik: GIZLEME_ESIGI, aninda: b.neden === "kisisel_veri",
+  });
+  if (r.durum === "yok") hata(404, "Kayıt bulunamadı.");
+  let gizlemeHatasi = false;
+  if (r.gizlendi) {
+    try {
+      await gizle(env, r.kayit, b.neden);
+    } catch (e) {
+      gizlemeHatasi = true;
+      console.error("gizleme:", e?.githubDurum ? e.message : e?.name);
+    }
+    await onbellekSil(istek);
+  }
+  await onayGH(env).issueAc({
+    baslik: bildirimBasligi(b),
+    govde: bildirimGovdesi(b, { sayi: r.sayi, gizlendi: r.gizlendi, zatenGizli: r.zatenGizli, gizlemeHatasi }),
+    etiketler: [ETIKET.bildirim],
+  });
   return json({ durum: "alindi" }, 202);
 }
 
-// ---------- Cron: 2 dakikayı dolduran temiz PR'ları birleştir ----------
-const kontrolIsareti = (sha, sonuc) => `<!-- kontrol:${sha} sonuc:${sonuc} -->`;
+// ---------- POST /v1/faydali ----------
+async function faydali(istek, env, depo) {
+  const { kayit_id, cihazAnahtari } = kayitVeCihazDogrula(await govdeOku(istek));
+  const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
+  await sinirUygula(depo, [[`fay:${await ipAnahtari(env, istek)}`, SINIR.faydaliIpGunluk]]);
+  const r = await depo("faydali", { id: kayit_id, uyeKodu: kod });
+  if (r.durum === "yok") hata(404, "Kayıt bulunamadı.");
+  await onbellekSil(istek);
+  return json({ faydali: r.faydali, benim: r.benim });
+}
 
-/**
- * "otomatik-onay" veya "silme-talebi" etiketli, en az 2 dakikalık, "elle-kontrol" etiketi olmayan
- * ve pr-kontrol iş akışı mevcut commit için başarılı olan PR'ları squash ile birleştirir.
- * Alt istek: 1 (liste) + PR başına en fazla 3 → en fazla 31.
- */
-export async function otomatikBirlestir(env, simdi = Date.now()) {
-  const gh = onayGH(env);
-  const prler = await gh.acikPrler();
-  const adaylar = prler
-    .filter((p) => {
-      const etiketler = (p.labels || []).map((l) => l.name);
-      if (etiketler.includes(ETIKET.elle) || p.draft) return false;
-      if (!etiketler.includes(ETIKET.otomatik) && !etiketler.includes(ETIKET.silme)) return false;
-      if (p.head?.repo?.full_name !== env.ONAY_REPO) return false;
-      if (!/^(gonderi|silme)\//.test(p.head.ref)) return false;
-      return simdi - Date.parse(p.created_at) >= OTOMATIK_ONAY_BEKLEME_MS;
-    })
-    .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
-    .slice(0, CRON_MAX_BIRLESTIRME);
+// ---------- Yönetici uç noktaları (Authorization: Bearer <ADMIN_TOKEN>) ----------
+function yoneticiMi(istek, env) {
+  const beklenen = env.ADMIN_TOKEN || "";
+  const gelen = (istek.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!beklenen || gelen.length !== beklenen.length) return false;
+  let fark = 0;
+  for (let i = 0; i < beklenen.length; i++) fark |= beklenen.charCodeAt(i) ^ gelen.charCodeAt(i);
+  return fark === 0;
+}
 
-  const sonuc = { birlestirilen: [], bekleyen: [] };
-  for (const p of adaylar) {
-    const yorumlar = await gh.prYorumlari(p.number);
-    const son = [...yorumlar]
-      .reverse()
-      .find((y) => y.user?.login === "github-actions[bot]" && (y.body || "").includes(`<!-- kontrol:${p.head.sha} `));
-    if (!son || !son.body.includes(kontrolIsareti(p.head.sha, "basarili"))) {
-      sonuc.bekleyen.push(p.number);
-      continue;
-    }
-    try {
-      await gh.prBirlestir(p.number, p.head.sha);
-    } catch (e) {
-      if ([405, 409, 422].includes(e.githubDurum)) {
-        sonuc.bekleyen.push(p.number);
-        continue;
-      }
-      throw e;
-    }
-    await gh.dalSil(p.head.ref).catch(() => {});
-    sonuc.birlestirilen.push(p.number);
+const idAl = (g) => {
+  if (!g || typeof g.kayit_id !== "string" || !KAYIT_ID_RE.test(g.kayit_id)) hata(400, "kayit_id geçersiz.");
+  return g.kayit_id;
+};
+
+async function yGeriYukle(istek, env, depo) {
+  const id = idAl(await govdeOku(istek));
+  const { kayit } = await depo("getir", { id });
+  if (!kayit) hata(404, "Kayıt bulunamadı.");
+  if (!kayit.gizli) hata(409, "Kayıt zaten yayında.");
+  const onay = onayGH(env);
+  const fotolar = [];
+  for (const f of kayit.fotolar) {
+    const b64 = await onay.dosyaBase64(`gizlenen/${id}/${dosyaAdi(f)}`);
+    if (b64) fotolar.push({ yol: f, icerik: b64, kodlama: "base64" });
   }
-  return sonuc;
+  await yayinGH(env).dogrudanCommit({ mesaj: `Geri yüklendi: ${id}`, dosyalar: [kayitDosyasi(kayit), ...fotolar] });
+  await onay.dogrudanCommit({ mesaj: `Geri yüklendi: ${id}`, dosyalar: gizliYollar(kayit).map((yol) => ({ yol, sil: true })) });
+  const r = await depo("geriYukle", { id });
+  await onbellekSil(istek);
+  return json({ durum: "geri-yuklendi", kayit: apiKaydi(r.kayit, env.YAYIN_REPO) });
+}
+
+async function ySil(istek, env, depo) {
+  const id = idAl(await govdeOku(istek));
+  const { kayit } = await depo("getir", { id });
+  if (!kayit) hata(404, "Kayıt bulunamadı.");
+  await arsivdenKaldir(env, [kayit], `Yönetici sildi: ${id}`);
+  await depo("yoneticiSil", { id });
+  await onbellekSil(istek);
+  return json({ durum: "silindi" });
+}
+
+async function yGizliler(_istek, env, depo) {
+  const { kayitlar: liste } = await depo("listele", { gizliler: true });
+  return json({ kayitlar: liste.map((k) => ({ id: k.id, koy_adi: k.koy_adi, olusturma: k.olusturma })) });
+}
+
+/** Eski akıştan kalan bir kaydı (ör. onay bekleyen PR) yeni yapıya aktarır. */
+async function yIceAktar(istek, env, depo) {
+  const g = await govdeOku(istek);
+  const k = g?.kayit;
+  if (!k || typeof k.uye_kodu !== "string" || !UYE_KODU_RE.test(k.uye_kodu)) hata(400, "kayit.uye_kodu geçersiz.");
+  const fotolar = Array.isArray(g.fotolar) ? g.fotolar : [];
+  const kayit = {
+    id: k.id, lat: k.lat, lon: k.lon, koy_adi: k.koy_adi ?? null, derinlik_m: k.derinlik_m ?? null,
+    dip: k.dip ?? [], tutuculuk: k.tutuculuk ?? null, notlar: k.notlar ?? "", tarih: k.tarih,
+    fotolar: fotolar.map((f, i) => `foto/${k.id}-${i + 1}.${f.tur === "jpeg" ? "jpg" : "webp"}`),
+    olusturma: k.olusturma, riza_surum: k.riza_surum, uye_kodu: k.uye_kodu, faydali: 0, gizli: false,
+    denetlenemedi: true,
+  };
+  const sorunlar = kayitDosyasiDogrula(dosyaKaydi(kayit));
+  if (sorunlar.length) hata(400, `Kayıt geçersiz: ${sorunlar.join("; ")}`);
+  for (const f of fotolar) {
+    const bayt = Uint8Array.from(atob(f.b64), (c) => c.charCodeAt(0));
+    const s = fotoSorunu(bayt, f.tur);
+    if (s) hata(s.durum, s.hata);
+  }
+  await yayinGH(env).dogrudanCommit({
+    mesaj: `İçe aktarıldı: ${kayit.id}`,
+    dosyalar: [kayitDosyasi(kayit), ...fotolar.map((f, i) => ({ yol: kayit.fotolar[i], icerik: f.b64, kodlama: "base64" }))],
+  });
+  await depo("ekle", { kayit });
+  await onbellekSil(istek);
+  return json({ durum: "yayinda", kayit: apiKaydi(kayit, env.YAYIN_REPO) }, 201);
 }
 
 // ---------- Yönlendirme ----------
 const YOLLAR = {
   "POST /v1/koy-kaydi": koyKaydi,
-  "POST /v1/sil": sil,
+  "GET /v1/kayitlar": kayitlar,
+  "POST /v1/kayit-sil": kayitSil,
+  "POST /v1/sil": uyeSil,
   "POST /v1/bildir": bildir,
+  "POST /v1/faydali": faydali,
+};
+const YONETIM = {
+  "POST /v1/yonetim/geri-yukle": yGeriYukle,
+  "POST /v1/yonetim/sil": ySil,
+  "GET /v1/yonetim/gizliler": yGizliler,
+  "POST /v1/yonetim/ice-aktar": yIceAktar,
 };
 
-async function yonlendir(istek, env) {
+async function yonlendir(istek, env, ctx) {
   const { pathname } = new URL(istek.url);
   if (istek.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   if (pathname === "/v1/saglik") {
     if (istek.method !== "GET" && istek.method !== "HEAD") return hataYaniti(405, "Bu yöntem desteklenmiyor.");
     return json({ ok: true });
   }
-  const isleyici = YOLLAR[`${istek.method} ${pathname}`];
+  const anahtar = `${istek.method} ${pathname}`;
+  let isleyici = YOLLAR[anahtar];
+  if (!isleyici && YONETIM[anahtar]) {
+    if (!yoneticiMi(istek, env)) return hataYaniti(401, "Yetkisiz.");
+    isleyici = YONETIM[anahtar];
+  }
   if (!isleyici) {
-    const yolVar = Object.keys(YOLLAR).some((k) => k.endsWith(` ${pathname}`));
+    const yolVar = [...Object.keys(YOLLAR), ...Object.keys(YONETIM)].some((k) => k.endsWith(` ${pathname}`));
     return yolVar ? hataYaniti(405, "Bu yöntem desteklenmiyor.") : hataYaniti(404, "Bulunamadı.");
   }
   ortamiDenetle(env);
-  return isleyici(istek, env);
+  return isleyici(istek, env, depoIstemcisi(env), ctx);
 }
 
 export default {
-  async scheduled(_olay, env, ctx) {
-    ctx.waitUntil(
-      otomatikBirlestir(env).catch((e) => console.error("otomatik birleştirme:", e?.githubDurum ? e.message : e?.name)),
-    );
-  },
-
-  async fetch(istek, env) {
+  async fetch(istek, env, ctx) {
     try {
-      return await yonlendir(istek, env);
+      return await yonlendir(istek, env, ctx);
     } catch (e) {
       if (e instanceof IstekHatasi) return hataYaniti(e.durum, e.message, e.basliklar, e.ekVeri);
       // Günlüğe kişisel veri yazılmaz: yalnızca hata türü / GitHub durum kodu.
@@ -325,7 +385,7 @@ export default {
         console.error(e.message);
         return hataYaniti(502, "Veri merkezine şu an yazılamıyor. Lütfen daha sonra tekrar deneyin.");
       }
-      console.error("beklenmeyen hata:", e && e.name);
+      console.error("beklenmeyen hata:", e && e.name, e && e.message);
       return hataYaniti(500, "Sunucu hatası. Lütfen daha sonra tekrar deneyin.");
     }
   },

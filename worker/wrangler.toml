@@ -1,5 +1,5 @@
 # RotaHava Veri Merkezi — Cloudflare Worker ayarları
-# Gizli bilgiler (GITHUB_TOKEN, HMAC_SECRET) bu dosyaya YAZILMAZ;
+# Gizli bilgiler (GITHUB_TOKEN, HMAC_SECRET, ADMIN_TOKEN) bu dosyaya YAZILMAZ;
 # `npx wrangler secret put ...` komutuyla Cloudflare'e kaydedilir. Bkz. KURULUM.md
 name = "rotahava-veri-merkezi"
 main = "src/index.js"
@@ -11,24 +11,32 @@ workers_dev = true
 enabled = false
 
 [vars]
-# Gönderi PR'ları, silme talepleri ve bildirimler GİZLİ onay deposunda açılır.
+# GİZLİ depo: bildirim Issue'ları ve gizlenen kayıtların kopyaları (gizlenen/<id>/).
 ONAY_REPO = "ugurraydemir-ux/rotahava-veri-merkezi-onay"
-# Açık yayın deposu: Worker buraya yazmaz, yalnızca silme taramasında okur.
+# AÇIK arşiv: fotoğraf ve kayıt dosyaları doğrudan main dalına yazılır.
 YAYIN_REPO = "ugurraydemir-ux/rotahava-veri-merkezi"
 GITHUB_BRANCH = "main"
 YAYIN_URL = "https://ugurraydemir-ux.github.io/rotahava-veri-merkezi/index.json"
 
-# Hız sınırı sayaçları (24 saat ömürlü). id değerini
-# `npx wrangler kv namespace create RATE` komutunun çıktısından alın.
+# Eski hız sınırı deposu (v1). v2'de kullanılmıyor; geri dönüş için duruyor.
 [[kv_namespaces]]
 binding = "RATE"
 id = "4dc4515b9a0c4177ad5a3201acd0cf2a"
 
-# Otomatik görsel/metin denetimi (Workers AI, ücretsiz kota: günde 10.000 neuron).
+# Canlı veri deposu (v2): tek Durable Object, SQLite tabanlı (ücretsiz planda kullanılabilir).
+[[durable_objects.bindings]]
+name = "DEPO"
+class_name = "VeriDeposu"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VeriDeposu"]
+
+# Otomatik görsel/metin süzgeci (Workers AI, ücretsiz kota: günde 10.000 neuron).
 # Model: @cf/meta/llama-4-scout-17b-16e-instruct (src/moderasyon.js)
 [ai]
 binding = "AI"
 
-# Her dakika: 2 dakikayı dolduran temiz gönderileri ve silme taleplerini birleştirir.
+# v2'de zamanlanmış iş yok (otomatik onay kaldırıldı).
 [triggers]
-crons = ["* * * * *"]
+crons = []

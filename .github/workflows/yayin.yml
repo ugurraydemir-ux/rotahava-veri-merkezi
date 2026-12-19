@@ -1,5 +1,7 @@
-# main dalına her birleştirmede (merge = onay) kayıtları doğrular,
-# dist/index.json + dist/foto/ üretir ve GitHub Pages'e yayınlar.
+# main dalına her yazımda (Worker yeni kaydı doğrudan commit'ler) kayıtları doğrular,
+# YEDEK yayın dosyası dist/index.json (+ dist/foto/) üretir ve GitHub Pages'e yayınlar.
+# Canlı kaynak Worker'ın GET /v1/kayitlar ucudur; bu dosya yalnızca yedektir.
+# Peş peşe commit'lerde eski çalışma iptal edilir, yalnızca en güncel hâl yayınlanır.
 name: Yayın
 
 on:
@@ -14,7 +16,7 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   derle:

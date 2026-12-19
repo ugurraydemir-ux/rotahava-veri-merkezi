@@ -1,14 +1,17 @@
-// Testler için ortak yardımcılar: sahte görseller, sahte KV ve sahte GitHub.
+// Testler için ortak yardımcılar: sahte görseller, sahte Durable Object, sahte GitHub, sahte AI.
+import { VeriDeposu } from "../src/depo.js";
 
 export const CIHAZ = "a".repeat(32) + "0123456789abcdef0123456789abcdef";
+export const CIHAZ2 = "b".repeat(64);
+export const CIHAZ3 = "c".repeat(64);
 export const GIZLI = "test-gizli-anahtar-yalnizca-test";
+export const ADMIN = "test-yonetici-anahtari-0123456789";
 export const IP = "203.0.113.7";
 export const ONAY_DEPO = "ornek/veri-merkezi-onay";
 export const YAYIN_DEPO = "ornek/veri-merkezi";
 
 const bayt = (...parcalar) =>
   Uint8Array.from(parcalar.flatMap((p) => (typeof p === "string" ? [...p].map((c) => c.charCodeAt(0)) : p)));
-
 const le32 = (n) => [n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255];
 
 export function jpegTemiz(dolgu = 16) {
@@ -63,89 +66,41 @@ export function iyiGovde(ek = {}) {
   };
 }
 
-export function sahteKV() {
+// ---------- Sahte Durable Object ----------
+export function sahteDepolama() {
   const m = new Map();
+  const kopya = (v) => (v === undefined ? undefined : structuredClone(v));
   return {
     m,
-    putlar: [],
     async get(a) {
-      return m.has(a) ? m.get(a) : null;
+      return kopya(m.get(a));
     },
-    async put(a, v, secenek) {
-      this.putlar.push({ a, v, secenek });
-      m.set(a, v);
+    async put(a, v) {
+      m.set(a, kopya(v));
+    },
+    async delete(a) {
+      for (const x of Array.isArray(a) ? a : [a]) m.delete(x);
+    },
+    async list({ prefix = "" } = {}) {
+      return new Map([...m].filter(([a]) => a.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([a, v]) => [a, kopya(v)]));
     },
   };
 }
 
-const yanit = (veri, durum = 200) =>
-  new Response(veri === null ? null : JSON.stringify(veri), {
-    status: durum,
-    headers: { "Content-Type": "application/json" },
-  });
-
-/**
- * Sahte GitHub + Pages.
- * durum: { prler, agac, bloblar (onay deposu), yayinAgaci, yayinBloblari (açık depo), yayin (index.json) }
- * Her çağrı cagrilar[] içine { yontem, url, govde } olarak kaydedilir.
- */
-export function sahteGitHub(durum = {}) {
-  const cagrilar = [];
-  let blobNo = 0;
-  const fetchFn = async (url, secenek = {}) => {
-    const yontem = secenek.method || "GET";
-    const govde = typeof secenek.body === "string" ? secenek.body : null;
-    cagrilar.push({ yontem, url: String(url), govde, basliklar: secenek.headers || {} });
-    const u = new URL(url);
-    if (u.hostname.endsWith("github.io")) return durum.yayin ? yanit(durum.yayin) : yanit({}, 404);
-    const depo = /^\/repos\/([^/]+\/[^/]+)\//.exec(u.pathname)?.[1];
-    const y = u.pathname.replace(/^\/repos\/[^/]+\/[^/]+\//, "");
-    const anahtar = `${yontem} ${y}`;
-    if (depo === YAYIN_DEPO) {
-      // Açık depo: Worker yalnızca okuyabilir.
-      if (yontem !== "GET") return yanit({ message: "açık depoya yazma yasak" }, 403);
-      if (anahtar === "GET git/ref/heads/main") return yanit({ object: { sha: "yayinsha" } });
-      if (anahtar === "GET git/commits/yayinsha") return yanit({ tree: { sha: "yayinagac" } });
-      if (anahtar === "GET git/trees/yayinagac") return yanit({ tree: durum.yayinAgaci || [], truncated: false });
-      const yb = /^GET git\/blobs\/(.+)$/.exec(anahtar);
-      if (yb && durum.yayinBloblari?.[yb[1]] !== undefined)
-        return yanit({ content: Buffer.from(durum.yayinBloblari[yb[1]]).toString("base64"), encoding: "base64" });
-      return yanit({ message: "bulunamadı" }, 404);
-    }
-    if (depo !== ONAY_DEPO) return yanit({ message: "bilinmeyen depo" }, 404);
-    if (anahtar === "GET git/ref/heads/main") return yanit({ object: { sha: "anasha" } });
-    if (anahtar === "GET git/commits/anasha") return yanit({ tree: { sha: "agacsha" } });
-    if (anahtar === "POST git/blobs") return yanit({ sha: `blob${++blobNo}` }, 201);
-    if (anahtar === "POST git/trees") return yanit({ sha: "yeniagac" }, 201);
-    if (anahtar === "POST git/commits") return yanit({ sha: "yenicommit" }, 201);
-    if (anahtar === "POST git/refs") return yanit({}, 201);
-    if (anahtar === "POST pulls") return yanit({ number: 42 }, 201);
-    if (/^POST issues\/\d+\/labels$/.test(anahtar)) return yanit([]);
-    if (/^POST issues\/\d+\/comments$/.test(anahtar)) return yanit({}, 201);
-    const yorum = /^GET issues\/(\d+)\/comments$/.exec(anahtar);
-    if (yorum) return yanit(durum.yorumlar?.[yorum[1]] || []);
-    const birlestir = /^PUT pulls\/(\d+)\/merge$/.exec(anahtar);
-    if (birlestir) {
-      const h = durum.birlesmeHatasi?.[birlestir[1]];
-      return h ? yanit({ message: "olmadı" }, h) : yanit({ merged: true });
-    }
-    if (anahtar === "POST issues") return yanit({ number: 5 }, 201);
-    if (anahtar === "GET pulls") return yanit(durum.prler || []);
-    if (/^PATCH pulls\/\d+$/.test(anahtar)) return yanit({});
-    if (/^DELETE git\/refs\/heads\//.test(anahtar)) return yanit(null, 204);
-    if (anahtar === "GET git/trees/agacsha") return yanit({ tree: durum.agac || [], truncated: false });
-    const blob = /^GET git\/blobs\/(.+)$/.exec(anahtar);
-    if (blob && durum.bloblar?.[blob[1]] !== undefined)
-      return yanit({ content: Buffer.from(durum.bloblar[blob[1]]).toString("base64"), encoding: "base64" });
-    return yanit({ message: "bulunamadı" }, 404);
+export function sahteDO() {
+  const depolama = sahteDepolama();
+  const nesne = new VeriDeposu({ storage: depolama });
+  return {
+    depolama,
+    baglanti: {
+      idFromName: () => "ana",
+      get: () => ({ fetch: (url, init) => nesne.fetch(new Request(url, init)) }),
+    },
   };
-  return { fetchFn, cagrilar };
 }
 
-/**
- * Sahte Workers AI. gorsel / metin: sabit yanıt, fonksiyon veya Error (fırlatılır).
- * Varsayılan: her şey uygun.
- */
+// ---------- Sahte AI ----------
+/** gorsel / metin: sabit yanıt, fonksiyon veya Error (fırlatılır). Varsayılan: her şey uygun. */
 export function sahteAI({ gorsel = '{"uygun": true, "neden": "yok"}', metin = '{"uygun": true, "neden": "yok"}' } = {}) {
   const cagrilar = [];
   return {
@@ -161,33 +116,105 @@ export function sahteAI({ gorsel = '{"uygun": true, "neden": "yok"}', metin = '{
   };
 }
 
-export function ortam(kv = sahteKV(), ek = {}) {
+// ---------- Sahte GitHub (gerçekçi: dosya ağacı, commit, ref çakışması) ----------
+const yanit = (veri, durum = 200) =>
+  new Response(veri === null ? null : JSON.stringify(veri), { status: durum, headers: { "Content-Type": "application/json" } });
+
+/**
+ * depolar: { [depoAdı]: Map(yol → base64 içerik) }. durum.cakisma: ilk N ref güncellemesi 422 döner
+ * (bu sırada başka biri commit atmış gibi dal ilerler).
+ */
+export function sahteGitHub(durum = {}) {
+  const cagrilar = [];
+  const depolar = {};
+  const depo = (ad) =>
+    (depolar[ad] ??= { dosyalar: new Map(), bas: "c0", sayac: 0, bloblar: new Map(), agaclar: new Map(), commitler: new Map() });
+  let cakisma = durum.cakisma || 0;
+  let issueNo = 0;
+
+  const fetchFn = async (url, secenek = {}) => {
+    const yontem = secenek.method || "GET";
+    const govde = typeof secenek.body === "string" ? secenek.body : null;
+    cagrilar.push({ yontem, url: String(url), govde });
+    const u = new URL(url);
+    const m = /^\/repos\/([^/]+\/[^/]+)\/(.*)$/.exec(u.pathname);
+    if (!m) return yanit({ message: "?" }, 404);
+    const d = depo(m[1]);
+    const y = m[2];
+    const g = govde ? JSON.parse(govde) : null;
+    const yeniSha = (o) => `${o}${++d.sayac}`;
+
+    if (yontem === "GET" && y === "git/ref/heads/main") return yanit({ object: { sha: d.bas } });
+    if (yontem === "GET" && y.startsWith("git/commits/")) {
+      const sha = y.split("/")[2];
+      return yanit({ tree: { sha: sha === d.bas ? `agac-${d.bas}` : `agac-${sha}` } });
+    }
+    if (yontem === "GET" && y.startsWith("git/trees/"))
+      return yanit({ tree: [...d.dosyalar.keys()].map((path) => ({ path, type: "blob", sha: `x` })), truncated: false });
+    if (yontem === "POST" && y === "git/blobs") {
+      const sha = yeniSha("b");
+      d.bloblar.set(sha, g.encoding === "base64" ? g.content : Buffer.from(g.content).toString("base64"));
+      return yanit({ sha }, 201);
+    }
+    if (yontem === "POST" && y === "git/trees") {
+      for (const e of g.tree)
+        if (e.sha === null && !d.dosyalar.has(e.path)) return yanit({ message: "olmayan dosya silinemez" }, 422);
+      const sha = yeniSha("t");
+      d.agaclar.set(sha, g.tree);
+      return yanit({ sha }, 201);
+    }
+    if (yontem === "POST" && y === "git/commits") {
+      const sha = yeniSha("c");
+      d.commitler.set(sha, { agac: g.tree, ebeveyn: g.parents[0], mesaj: g.message });
+      return yanit({ sha }, 201);
+    }
+    if (yontem === "PATCH" && y === "git/refs/heads/main") {
+      if (cakisma > 0) {
+        cakisma--;
+        d.bas = yeniSha("c-baska");
+        return yanit({ message: "Update is not a fast forward" }, 422);
+      }
+      const c = d.commitler.get(g.sha);
+      if (!c || c.ebeveyn !== d.bas) return yanit({ message: "Update is not a fast forward" }, 422);
+      for (const e of d.agaclar.get(c.agac)) {
+        if (e.sha === null) d.dosyalar.delete(e.path);
+        else d.dosyalar.set(e.path, d.bloblar.get(e.sha));
+      }
+      d.bas = g.sha;
+      return yanit({ object: { sha: g.sha } });
+    }
+    if (yontem === "GET" && y.startsWith("contents/")) {
+      const yol = decodeURIComponent(y.slice("contents/".length));
+      return d.dosyalar.has(yol) ? yanit({ content: d.dosyalar.get(yol), encoding: "base64" }) : yanit({ message: "yok" }, 404);
+    }
+    if (yontem === "POST" && y === "issues") return yanit({ number: ++issueNo }, 201);
+    return yanit({ message: "bulunamadı" }, 404);
+  };
+
+  const dosyalar = (ad) => depo(ad).dosyalar;
+  const metin = (ad, yol) => Buffer.from(depo(ad).dosyalar.get(yol), "base64").toString("utf8");
+  return { fetchFn, cagrilar, dosyalar, metin, depo };
+}
+
+export function ortam(ek = {}) {
+  const dobj = sahteDO();
   return {
     AI: sahteAI(),
     GITHUB_TOKEN: "test-token",
     HMAC_SECRET: GIZLI,
+    ADMIN_TOKEN: ADMIN,
     ONAY_REPO: ONAY_DEPO,
     YAYIN_REPO: YAYIN_DEPO,
-    GITHUB_BRANCH: "main",
-    RATE: kv,
+    DEPO: dobj.baglanti,
+    _depolama: dobj.depolama,
     ...ek,
   };
 }
 
-export function istek(yol, govde, { ip = IP, yontem = "POST" } = {}) {
+export function istek(yol, govde, { ip = IP, yontem, basliklar = {} } = {}) {
   return new Request(`https://veri.example.workers.dev${yol}`, {
-    method: yontem,
-    headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+    method: yontem || (govde === undefined ? "GET" : "POST"),
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip, ...basliklar },
     body: govde === undefined ? undefined : typeof govde === "string" ? govde : JSON.stringify(govde),
   });
-}
-
-/** Commit'e giren dosyaların içeriklerini (çözülmüş) döndürür. */
-export function commitlenenler(cagrilar) {
-  return cagrilar
-    .filter((c) => c.yontem === "POST" && c.url.endsWith("/git/blobs"))
-    .map((c) => {
-      const g = JSON.parse(c.govde);
-      return g.encoding === "base64" ? Buffer.from(g.content, "base64").toString("latin1") : g.content;
-    });
 }

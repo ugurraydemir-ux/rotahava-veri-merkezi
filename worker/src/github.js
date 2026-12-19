@@ -80,6 +80,56 @@ export class GitHub {
     return { commitSha: commit.sha };
   }
 
+  /**
+   * Dosyaları doğrudan bir dala (main) commit'ler. Dal o sırada ilerlemişse (çakışma) baştan dener.
+   * dosyalar: [{ yol, icerik, kodlama } | { yol, sil: true }]. Var olmayan dosyaların silinmesi atlanır.
+   * Dönüş: { commitSha } veya değişiklik yoksa { commitSha: null }.
+   */
+  async dogrudanCommit({ dal = "main", mesaj, dosyalar, deneme = 3 }) {
+    const bloblar = new Map();
+    for (const d of dosyalar) {
+      if (d.sil) continue;
+      const b = await this.istek("git/blobs", { yontem: "POST", govde: { content: d.icerik, encoding: d.kodlama } });
+      bloblar.set(d.yol, b.sha);
+    }
+    const silinecek = dosyalar.filter((d) => d.sil).map((d) => d.yol);
+    for (let i = 1; ; i++) {
+      const taban = await this.dalDurumu(dal);
+      let mevcut = null;
+      if (silinecek.length) {
+        const { girdiler } = await this.agacListesi(taban.agacSha);
+        mevcut = new Set(girdiler.filter((e) => e.type === "blob").map((e) => e.path));
+      }
+      const girdiler = [
+        ...[...bloblar].map(([path, sha]) => ({ path, mode: "100644", type: "blob", sha })),
+        ...silinecek.filter((y) => mevcut.has(y)).map((path) => ({ path, mode: "100644", type: "blob", sha: null })),
+      ];
+      if (girdiler.length === 0) return { commitSha: null };
+      const agac = await this.istek("git/trees", { yontem: "POST", govde: { base_tree: taban.agacSha, tree: girdiler } });
+      const commit = await this.istek("git/commits", {
+        yontem: "POST",
+        govde: { message: mesaj, tree: agac.sha, parents: [taban.commitSha] },
+      });
+      try {
+        await this.istek(`git/refs/heads/${dal}`, { yontem: "PATCH", govde: { sha: commit.sha, force: false } });
+        return { commitSha: commit.sha };
+      } catch (e) {
+        if (e.githubDurum !== 422 || i >= deneme) throw e; // 422: hızlı ileri alınamadı → yeniden dene
+      }
+    }
+  }
+
+  /** Bir dosyanın içeriğini base64 olarak okur (yoksa null). */
+  async dosyaBase64(yol, dal = "main") {
+    try {
+      const d = await this.istek(`contents/${yol}?ref=${encodeURIComponent(dal)}`);
+      return String(d.content || "").replace(/\s/g, "");
+    } catch (e) {
+      if (e.githubDurum === 404) return null;
+      throw e;
+    }
+  }
+
   prAc({ baslik, dal, taban, govde }) {
     return this.istek("pulls", { yontem: "POST", govde: { title: baslik, head: dal, base: taban, body: govde } });
   }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { koyKaydiDogrula, silDogrula, bildirDogrula, IstekHatasi } from "../src/dogrulama.js";
+import { koyKaydiDogrula, silDogrula, bildirDogrula, kayitVeCihazDogrula, IstekHatasi } from "../src/dogrulama.js";
 import { fotoSorunu } from "../../scripts/lib/gorsel.js";
 import { icerikSorunu, temizle } from "../../scripts/lib/metin.js";
 import { iyiGovde, b64, jpegTemiz, jpegExif, webpTemiz, webpExif, CIHAZ } from "./yardimci.js";
@@ -50,7 +50,8 @@ test("konum, derinlik, dip, tarih, sürüm ve cihaz anahtarı denetimi", () => {
   reddet(iyiGovde({ lat: "36.1" }));
   reddet(iyiGovde({ derinlik_m: -1 }));
   reddet(iyiGovde({ derinlik_m: 100.5 }));
-  reddet(iyiGovde({ dip: [] }));
+  reddet(iyiGovde({ dip: "kum" }));
+  reddet(iyiGovde({ fotolar: [], dip: [], derinlik_m: null }));
   reddet(iyiGovde({ dip: ["kum", "lav"] }));
   reddet(iyiGovde({ tutuculuk: "cok_iyi" }));
   reddet(iyiGovde({ tarih: "2026-13" }));
@@ -136,6 +137,12 @@ test("sil ve bildir gövdeleri", () => {
   assert.throws(() => silDogrula({ cihaz_anahtari: CIHAZ, x: 1 }), IstekHatasi);
   const b = bildirDogrula({ kayit_id: "20261219-0a1b2c3d", neden: "kisisel_veri", aciklama: "Fotoğrafta tekne adı okunuyor" });
   assert.equal(b.neden, "kisisel_veri");
+  assert.equal(b.cihazAnahtari, null);
+  assert.equal(bildirDogrula({ kayit_id: "20261219-0a1b2c3d", neden: "diger", cihaz_anahtari: CIHAZ }).cihazAnahtari, CIHAZ);
+  assert.throws(() => bildirDogrula({ kayit_id: "20261219-0a1b2c3d", neden: "diger", cihaz_anahtari: "kisa" }), IstekHatasi);
+  assert.equal(kayitVeCihazDogrula({ kayit_id: "20261219-0a1b2c3d", cihaz_anahtari: CIHAZ }).kayit_id, "20261219-0a1b2c3d");
+  assert.throws(() => kayitVeCihazDogrula({ kayit_id: "20261219-0a1b2c3d" }), IstekHatasi);
+  assert.throws(() => kayitVeCihazDogrula({ kayit_id: "../x", cihaz_anahtari: CIHAZ }), IstekHatasi);
   assert.throws(() => bildirDogrula({ kayit_id: "x", neden: "yanlis" }), IstekHatasi);
   assert.throws(() => bildirDogrula({ kayit_id: "20261219-0a1b2c3d", neden: "baska" }), IstekHatasi);
   assert.throws(() => bildirDogrula({ kayit_id: "20261219-0a1b2c3d", neden: "diger", aciklama: "a".repeat(301) }), IstekHatasi);

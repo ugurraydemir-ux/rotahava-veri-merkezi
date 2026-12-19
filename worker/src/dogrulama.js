@@ -76,14 +76,18 @@ export function koyKaydiDogrula(g, simdi = new Date()) {
 
   const koy_adi = metinAlani(g.koy_adi, "Koy adı", MAX_KOY_ADI);
 
-  if (!sayiMi(g.derinlik_m) || g.derinlik_m < 0 || g.derinlik_m > MAX_DERINLIK)
-    hata(`Derinlik 0 ile ${MAX_DERINLIK} metre arasında olmalı.`);
-  const derinlik_m = yuvarla(g.derinlik_m, 1);
+  let derinlik_m = null;
+  if (g.derinlik_m !== undefined && g.derinlik_m !== null) {
+    if (!sayiMi(g.derinlik_m) || g.derinlik_m < 0 || g.derinlik_m > MAX_DERINLIK)
+      hata(`Derinlik 0 ile ${MAX_DERINLIK} metre arasında olmalı.`);
+    derinlik_m = yuvarla(g.derinlik_m, 1);
+  }
 
-  if (!Array.isArray(g.dip) || g.dip.length < 1) hata("En az bir dip yapısı seçilmeli.");
-  if (g.dip.length > DIP_DEGERLERI.length) hata("Dip yapısı listesi çok uzun.");
-  for (const d of g.dip) if (!DIP_DEGERLERI.includes(d)) hata("Geçersiz dip yapısı değeri.");
-  const dip = [...new Set(g.dip)];
+  const hamDip = g.dip === undefined || g.dip === null ? [] : g.dip;
+  if (!Array.isArray(hamDip)) hata("dip bir liste olmalı.");
+  if (hamDip.length > DIP_DEGERLERI.length) hata("Dip yapısı listesi çok uzun.");
+  for (const d of hamDip) if (!DIP_DEGERLERI.includes(d)) hata("Geçersiz dip yapısı değeri.");
+  const dip = [...new Set(hamDip)];
 
   let tutuculuk = null;
   if (g.tutuculuk !== undefined && g.tutuculuk !== null) {
@@ -127,6 +131,9 @@ export function koyKaydiDogrula(g, simdi = new Date()) {
     return { b64: f.b64, tur: f.tur, bayt };
   });
 
+  if (fotolar.length === 0 && derinlik_m === null && dip.length === 0)
+    hata("En az bir fotoğraf, derinlik veya dip yapısı girilmeli.");
+
   return {
     veri: { lat, lon, koy_adi, derinlik_m, dip, tutuculuk, notlar, tarih: g.tarih, riza_surum: r.surum },
     cihazAnahtari,
@@ -140,11 +147,24 @@ export function silDogrula(g) {
   return { cihazAnahtari: cihazAnahtariDenetle(g.cihaz_anahtari) };
 }
 
-/** POST /v1/bildir */
+const kayitIdDenetle = (x) => {
+  if (typeof x !== "string" || !KAYIT_ID_RE.test(x)) hata("kayit_id geçersiz.");
+  return x;
+};
+
+/** POST /v1/bildir (cihaz_anahtari isteğe bağlı) */
 export function bildirDogrula(g) {
-  anahtarlariDenetle(g, ["kayit_id", "neden", "aciklama"], "istek");
-  if (typeof g.kayit_id !== "string" || !KAYIT_ID_RE.test(g.kayit_id)) hata("kayit_id geçersiz.");
+  anahtarlariDenetle(g, ["kayit_id", "neden", "aciklama", "cihaz_anahtari"], "istek");
+  const kayit_id = kayitIdDenetle(g.kayit_id);
   if (!BILDIRIM_NEDENLERI.includes(g.neden)) hata("Geçersiz bildirim nedeni.");
   const aciklama = metinAlani(g.aciklama, "Açıklama", MAX_ACIKLAMA, { cokSatir: true, bos: "" });
-  return { kayit_id: g.kayit_id, neden: g.neden, aciklama };
+  const cihazAnahtari =
+    g.cihaz_anahtari === undefined || g.cihaz_anahtari === null ? null : cihazAnahtariDenetle(g.cihaz_anahtari);
+  return { kayit_id, neden: g.neden, aciklama, cihazAnahtari };
+}
+
+/** POST /v1/kayit-sil ve POST /v1/faydali: { kayit_id, cihaz_anahtari } */
+export function kayitVeCihazDogrula(g) {
+  anahtarlariDenetle(g, ["kayit_id", "cihaz_anahtari"], "istek");
+  return { kayit_id: kayitIdDenetle(g.kayit_id), cihazAnahtari: cihazAnahtariDenetle(g.cihaz_anahtari) };
 }

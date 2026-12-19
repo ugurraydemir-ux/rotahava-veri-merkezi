@@ -1,0 +1,145 @@
+// Canlı veri deposu: tek bir Durable Object (güçlü tutarlılık, yarış durumu yok).
+// Anahtarlar:
+//   k:<id>            iç kayıt (uye_kodu dahil; asla dışarı verilmez)
+//   b:<id>            bildirimde bulunanların özetleri (HMAC) listesi
+//   f:<id>            "faydalı" oyu verenlerin üye kodları listesi
+//   s:<gun>:<anahtar> günlük hız sınırı sayaçları (eski günler kendiliğinden temizlenir)
+//   temizlik          son sayaç temizliği günü
+
+const yanit = (veri, durum = 200) =>
+  new Response(JSON.stringify(veri), { status: durum, headers: { "Content-Type": "application/json" } });
+
+export class VeriDeposu {
+  constructor(state) {
+    this.storage = state.storage;
+  }
+
+  async fetch(istek) {
+    const { islem, ...a } = await istek.json();
+    const f = this[`_${islem}`];
+    if (typeof f !== "function") return yanit({ hata: "bilinmeyen işlem" }, 400);
+    return yanit(await f.call(this, a));
+  }
+
+  // ---------- kayıtlar ----------
+  async _ekle({ kayit }) {
+    await this.storage.put(`k:${kayit.id}`, kayit);
+    return { ok: true };
+  }
+
+  async _listele({ gizliler = false }) {
+    const m = await this.storage.list({ prefix: "k:" });
+    return { kayitlar: [...m.values()].filter((k) => !!k.gizli === gizliler) };
+  }
+
+  async _getir({ id }) {
+    return { kayit: (await this.storage.get(`k:${id}`)) ?? null };
+  }
+
+  async kaldir(id) {
+    await this.storage.delete([`k:${id}`, `b:${id}`, `f:${id}`]);
+  }
+
+  /** Sahibi silebilir. Dönüş: { durum: "silindi"|"yasak"|"yok", kayit? } */
+  async _sil({ id, uyeKodu }) {
+    const k = await this.storage.get(`k:${id}`);
+    if (!k) return { durum: "yok" };
+    if (k.uye_kodu !== uyeKodu) return { durum: "yasak" };
+    await this.kaldir(id);
+    return { durum: "silindi", kayit: k };
+  }
+
+  /** Üyenin tüm kayıtları (gizliler dahil). */
+  async _uyeKayitlari({ uyeKodu }) {
+    const m = await this.storage.list({ prefix: "k:" });
+    return { kayitlar: [...m.values()].filter((k) => k.uye_kodu === uyeKodu) };
+  }
+
+  /** Üyenin tüm kayıtlarını (gizliler dahil) siler. */
+  async _uyeSil({ uyeKodu }) {
+    const m = await this.storage.list({ prefix: "k:" });
+    const silinen = [...m.values()].filter((k) => k.uye_kodu === uyeKodu);
+    for (const k of silinen) await this.kaldir(k.id);
+    return { kayitlar: silinen };
+  }
+
+  /** Yönetici: kaydı koşulsuz siler. */
+  async _yoneticiSil({ id }) {
+    const k = await this.storage.get(`k:${id}`);
+    if (!k) return { kayit: null };
+    await this.kaldir(id);
+    return { kayit: k };
+  }
+
+  // ---------- bildirim ----------
+  /**
+   * Farklı bildirenleri sayar; eşik aşılınca (veya anında gizle denince) kaydı gizler.
+   * Dönüş: { durum: "yok" } | { sayi, gizlendi (bu çağrıda gizlendi mi), zatenGizli, kayit }
+   */
+  async _bildir({ id, bildiren, esik, aninda }) {
+    const k = await this.storage.get(`k:${id}`);
+    if (!k) return { durum: "yok" };
+    const liste = (await this.storage.get(`b:${id}`)) ?? [];
+    if (!liste.includes(bildiren)) liste.push(bildiren);
+    await this.storage.put(`b:${id}`, liste);
+    const zatenGizli = !!k.gizli;
+    let gizlendi = false;
+    if (!zatenGizli && (aninda || liste.length >= esik)) {
+      k.gizli = true;
+      await this.storage.put(`k:${id}`, k);
+      gizlendi = true;
+    }
+    return { sayi: liste.length, gizlendi, zatenGizli, kayit: k };
+  }
+
+  /** Yönetici: gizli kaydı geri açar, bildirimleri sıfırlar. */
+  async _geriYukle({ id }) {
+    const k = await this.storage.get(`k:${id}`);
+    if (!k) return { kayit: null };
+    k.gizli = false;
+    await this.storage.put(`k:${id}`, k);
+    await this.storage.delete(`b:${id}`);
+    return { kayit: k };
+  }
+
+  // ---------- faydalı oyu ----------
+  async _faydali({ id, uyeKodu }) {
+    const k = await this.storage.get(`k:${id}`);
+    if (!k || k.gizli) return { durum: "yok" };
+    const liste = (await this.storage.get(`f:${id}`)) ?? [];
+    const i = liste.indexOf(uyeKodu);
+    const benim = i < 0;
+    if (benim) liste.push(uyeKodu);
+    else liste.splice(i, 1);
+    await this.storage.put(`f:${id}`, liste);
+    k.faydali = liste.length;
+    await this.storage.put(`k:${id}`, k);
+    return { faydali: liste.length, benim };
+  }
+
+  // ---------- hız sınırı ----------
+  /** sayaclar: [[anahtar, limit], ...]. Biri doluysa { ok:false }, değilse hepsini artırır. */
+  async _sinir({ gun, sayaclar }) {
+    if ((await this.storage.get("temizlik")) !== gun) {
+      const eski = await this.storage.list({ prefix: "s:" });
+      const sil = [...eski.keys()].filter((a) => !a.startsWith(`s:${gun}:`));
+      for (let i = 0; i < sil.length; i += 128) await this.storage.delete(sil.slice(i, i + 128));
+      await this.storage.put("temizlik", gun);
+    }
+    const anahtarlar = sayaclar.map(([a]) => `s:${gun}:${a}`);
+    const degerler = await Promise.all(anahtarlar.map((a) => this.storage.get(a)));
+    if (sayaclar.some(([, limit], i) => (degerler[i] ?? 0) >= limit)) return { ok: false };
+    for (let i = 0; i < anahtarlar.length; i++) await this.storage.put(anahtarlar[i], (degerler[i] ?? 0) + 1);
+    return { ok: true };
+  }
+}
+
+/** Worker tarafı: DO'ya JSON-RPC çağrısı. */
+export function depoIstemcisi(env) {
+  const stub = env.DEPO.get(env.DEPO.idFromName("ana"));
+  return async (islem, args = {}) => {
+    const y = await stub.fetch("https://depo/rpc", { method: "POST", body: JSON.stringify({ islem, ...args }) });
+    if (!y.ok) throw new Error(`depo ${islem} -> ${y.status}`);
+    return y.json();
+  };
+}

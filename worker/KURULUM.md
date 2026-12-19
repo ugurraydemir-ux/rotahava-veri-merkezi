@@ -3,13 +3,16 @@
 Bu rehber, uygulamadan gelen koy kayıtlarını GitHub'a ileten küçük sunucu programını
 (**Cloudflare Worker**) kurmanız içindir. İki depo vardır:
 
-- **rotahava-veri-merkezi-onay** (GİZLİ): gönderiler burada onay bekler; siz burada onaylar/reddedersiniz.
-- **rotahava-veri-merkezi** (AÇIK): yalnızca onaylanan kayıtlar buraya aktarılır ve yayınlanır.
- Teknik bilgi gerekmez; adımları sırayla
+- **rotahava-veri-merkezi** (AÇIK): kayıtlar ve fotoğraflar buraya **anında** yazılır (onay yok).
+- **rotahava-veri-merkezi-onay** (GİZLİ): bildirim Issue'ları ve gizlenen kayıtların kopyaları
+  (`gizlenen/`) burada durur; **Actions → Yönetim** ile geri yükleme / silme yapılır.
+
+Teknik bilgi gerekmez; adımları sırayla
 yapın. Toplam süre yaklaşık 30 dakika.
 
 > ⚠️ **ÇOK ÖNEMLİ — GİZLİ BİLGİLER**
-> Bu rehberde iki gizli bilgi oluşturacaksınız: **GitHub anahtarı (token)** ve **HMAC gizli anahtarı**.
+> Bu rehberde üç gizli bilgi vardır: **GitHub anahtarı (token)**, **HMAC gizli anahtarı** ve
+> **yönetici anahtarı (ADMIN_TOKEN)**.
 > Bunları **hiç kimseyle paylaşmayın**: sohbete (Claude dâhil), e-postaya, WhatsApp'a, ekran
 > görüntüsüne veya herhangi bir dosyaya yazmayın. Yalnızca bu rehberde söylenen komut
 > sorduğunda yapıştırın. Yanlışlıkla paylaşırsanız hemen iptal edip yenisini oluşturun.
@@ -34,9 +37,8 @@ yapın. Toplam süre yaklaşık 30 dakika.
    Sarı `npm warn install-scripts` uyarısı görebilirsiniz; normaldir, bir şey yapmayın.
 3. **GitHub Pages'i açın (AÇIK depo):** github.com'da **rotahava-veri-merkezi** deposuna gidin → üstte **Settings** → solda **Pages** →
    "Build and deployment" altında **Source** kutusundan **GitHub Actions** seçin.
-4. **GİZLİ onay deposunda** (rotahava-veri-merkezi-onay):
-   - **Etiketler:** **Issues** → **Labels** → **New label** ile şu üçünü ekleyin:
-     `onay-bekliyor`, `silme-talebi`, `bildirim`.
+4. **GİZLİ depoda** (rotahava-veri-merkezi-onay):
+   - **Etiket:** **Issues** → **Labels** → **New label** ile `bildirim` etiketini ekleyin.
    - **Dal otomatik silme (KVKK):** **Settings** → **General** → aşağı kaydırın → "Pull Requests"
      bölümünde **Automatically delete head branches** kutusunu işaretleyin. Ayrıca depodaki
      "Dal temizliği" iş akışı, reddedilen gönderilerin dallarını her hafta siler.
@@ -49,8 +51,7 @@ yapın. Toplam süre yaklaşık 30 dakika.
 
 ## 2. Sınırlı yetkili GitHub anahtarı (token) oluşturun
 
-Tek bir token iki iş görür: Worker'ın gizli anahtarı (`GITHUB_TOKEN`) ve onay deposunun
-aktarım anahtarı (`YAYIN_TOKEN`).
+Bu token Worker'ın gizli anahtarı (`GITHUB_TOKEN`) olur. (v1'deki `YAYIN_TOKEN` artık kullanılmıyor.)
 
 1. github.com'da sağ üstteki **profil fotoğrafınıza** tıklayın → **Settings**.
 2. Sol menünün en altında **Developer settings**'e tıklayın.
@@ -65,11 +66,11 @@ aktarım anahtarı (`YAYIN_TOKEN`).
    - **Permissions** → **Repository permissions** bölümünü açın ve yalnızca şunları ayarlayın:
      - **Contents:** `Read and write`
      - **Issues:** `Read and write`
-     - **Pull requests:** `Read and write`
+     - **Pull requests:** `Read and write` (v2'de gerekmez; eski token'da açık kalabilir)
      - **Metadata:** `Read-only` (kendiliğinden seçilir)
    - Başka hiçbir izni açmayın.
-   - *Not:* GitHub bu izinleri seçilen iki depoya aynı şekilde uygular. Worker açık depoya
-     yalnızca okumak için erişir; açık depoya yazan tek şey onay deposundaki aktarım iş akışıdır.
+   - *Not:* Worker açık depoya yeni kayıtları ve fotoğrafları doğrudan yazar; gizli depoya
+     bildirim Issue'larını ve gizlenen kayıtların kopyalarını yazar.
 5. En altta **Generate token**'a tıklayın.
 6. `github_pat_...` ile başlayan anahtar **yalnızca bir kez** görünür. Yanındaki kopyala
    simgesine tıklayın. Bu sayfayı **kapatmadan** önce iki yere yapıştıracaksınız:
@@ -150,40 +151,74 @@ Bu adres gizli değildir; **token ve HMAC anahtarı ise asla paylaşılmaz**.
 
 ---
 
-## Otomatik denetim ve 2 dakikalık otomatik onay
+## Nasıl çalışır? (v2 — anında yayın)
 
-- Worker her fotoğrafı ve notu Cloudflare Workers AI ile denetler (ek kurulum gerekmez; `wrangler.toml`
-  içindeki `[ai]` bölümü yeterli). Uygunsuz içerik anında reddedilir, hiçbir yere kaydedilmez.
-- Temiz gönderiler onay deposunda `otomatik-onay` etiketiyle açılır. Worker her dakika çalışan bir
-  zamanlayıcıyla (`[triggers] crons`) 2 dakikayı dolduran ve otomatik kontrolü yeşil olan PR'ları
-  kendisi birleştirir. **Silme talepleri** de aynı şekilde 2 dakika sonra kendiliğinden onaylanır.
-- `elle-kontrol` etiketli PR'lar asla otomatik onaylanmaz; siz Merge veya Close yaparsınız.
-- **Durdurmak isterseniz:** 2 dakika dolmadan PR'ı kapatın (Close) veya `otomatik-onay` etiketini kaldırın.
-  **Sonradan geri almak için:** birleşmiş PR'ı açın → **Revert** düğmesi → açılan PR'ı Merge edin;
-  kayıt birkaç dakika içinde yayından kalkar.
-- Onay deposunda `otomatik-onay` ve `elle-kontrol` etiketleri de bulunmalıdır (Issues → Labels).
-- Ücretsiz Workers AI kotası günde 10.000 "neuron"dur; bir fotoğraf denetimi yaklaşık 50–80 neuron
-  harcar (günde ~120–150 fotoğraf). Kota biterse gönderiler reddedilmez, `elle-kontrol` olarak size gelir.
-- Zamanlayıcı yeni yayınlandıktan sonra ilk çalışması birkaç dakika sürebilir.
+- Gönderi önce **içerik süzgecinden** geçer (Cloudflare Workers AI; ek kurulum gerekmez, `wrangler.toml`
+  içindeki `[ai]` bölümü yeterli). Yalnızca alkol, uyuşturucu, şiddet, silah, kan, çıplaklık, cinsel
+  içerik, nefret sembolü, yakın çekim tanınabilir yüz ve okunabilir plaka reddedilir.
+  Deniz, tekne, koy, kasaba, liman ve su altı fotoğrafları serbesttir.
+- Süzgeç hata verirse veya günlük ücretsiz kota (10.000 neuron, ~120–150 fotoğraf) biterse
+  gönderi **yine yayınlanır**; iç kayıtta "denetlenemedi" işareti tutulur.
+- Uygun gönderi **hemen yayındadır**: Worker fotoğrafı ve kayıt dosyasını açık deponun `main`
+  dalına doğrudan yazar ve kaydı canlı depoya (Durable Object) ekler. Onay, PR veya zamanlayıcı yoktur.
+- **Bildirimler:** 3 farklı üye bildirirse veya biri "kişisel veri" bildirirse kayıt otomatik gizlenir:
+  açık depodan kaldırılır, kopyası gizli depoda `gizlenen/<kayıt-no>/` klasörüne taşınır ve size
+  bir Issue açılır.
+
+### Gizlenen kaydı geri yükleme veya bir kaydı silme (adım adım)
+
+1. GitHub'da **rotahava-veri-merkezi-onay** deposunu açın → üstte **Actions** sekmesi.
+2. Soldan **Yönetim** iş akışını seçin → sağda **Run workflow** düğmesi.
+3. **islem** listesinden seçin:
+   - `gizlileri-listele`: gizlenen kayıtları gösterir (kayıt no boş kalabilir),
+   - `geri-yukle`: gizlenen kaydı tekrar yayına alır,
+   - `sil`: kaydı her yerden kalıcı olarak siler.
+4. **kayit_id** kutusuna kayıt numarasını yazın (ör. `20261219-612fc427`; Issue başlığında yazar).
+5. Yeşil **Run workflow** → birkaç saniye sonra satır yeşil ✅ olur. Tıklayınca sonuç özette görünür.
+6. İş bittiyse ilgili Issue'yu **Close issue** ile kapatın.
+
+> Yönetim iş akışı, gizli depodaki `ADMIN_TOKEN` gizli anahtarını kullanır. Aynı değer Worker'da da
+> kayıtlıdır (`npx wrangler secret put ADMIN_TOKEN`). Değiştirirseniz ikisini birlikte güncelleyin.
+
+### Ücretsiz plan sınırları
+
+- **Workers:** günde 100.000 istek; istek başına en fazla 50 alt istek (GitHub çağrısı).
+- **Durable Objects (SQLite, ücretsiz):** günde 100.000 istek, 5 GB depolama — canlı kayıtlar,
+  oylar, bildirimler ve hız sınırı sayaçları burada. Bu yüzden KV yazma sınırına takılmaz.
+- **KV** (yalnızca eski sürümden kalan `RATE` bağı; v2 kullanmıyor): günde 1.000 yazma, 100.000 okuma.
+  Canlı depo KV'ye taşınırsa her kayıt/oy/bildirim bir yazma olur; günde 1.000'i aşınca yazma durur.
+- **GitHub API:** saatte 5.000 istek (bir kayıt ≈ 6–8 istek).
+- **Workers AI:** günde 10.000 neuron.
 
 ## Sık sorulanlar
 
 - **Güncelleme nasıl yapılır?** Kod değişince `worker` klasöründe `npx wrangler deploy` yeter.
-- **Token süresi dolarsa?** 2. adımı tekrarlayın: yeni token'ı hem onay deposundaki `YAYIN_TOKEN`
-  gizli anahtarına (aynı adla **Update**) hem de `npx wrangler secret put GITHUB_TOKEN` ile Worker'a girin.
+- **Token süresi dolarsa?** 2. adımı tekrarlayın ve yeni token'ı `npx wrangler secret put GITHUB_TOKEN`
+  ile Worker'a girin. Token'ın **iki depoda da** "Contents: Read and write" ve gizli depoda
+  "Issues: Read and write" yetkisi olmalıdır.
 - **Token sızdıysa?** GitHub → Settings → Developer settings → Fine-grained tokens → ilgili
   token → **Delete**. Sonra yenisini oluşturup 2.6 (a ve b) adımlarını tekrarlayın.
 - **Ücret?** Cloudflare Workers ücretsiz planı günde 100.000 isteğe kadar ücretsizdir.
-- **Onayladığım kayıt yayında görünmüyor?** Onay deposunda **Actions** sekmesinde "Yayına aktar",
-  açık depoda "Yayın" iş akışının yeşil olduğunu kontrol edin. Kırmızıysa `YAYIN_TOKEN`'ı kontrol edin.
+- **Kayıt uygulamada görünmüyor?** Canlı liste: Worker adresinin sonuna `/v1/kayitlar` ekleyip açın.
+  Orada varsa sorun uygulamadadır. Yedek liste (Pages) açık depoda "Yayın" iş akışıyla birkaç
+  dakikada güncellenir.
+- **Silinen fotoğraf adresi hâlâ açılıyor?** raw.githubusercontent.com birkaç dakika önbellekte tutar.
 
-## API özeti (geliştirici için)
+## API özeti (geliştirici için, v2)
 
 | Uç nokta | Gövde | Yanıt |
 |---|---|---|
-| `POST /v1/koy-kaydi` | koy kaydı (bkz. README) | `202 {"kayit_id","durum":"onay-bekliyor"}`, `400`, `413`, `429` |
-| `POST /v1/sil` | `{"cihaz_anahtari"}` | `202 {"durum":"silme-onay-bekliyor"\|"kayit-yok"\|"bekleyen-gonderiler-kapatildi"}` |
-| `POST /v1/bildir` | `{"kayit_id","neden","aciklama"}` | `202 {"durum":"alindi"}` |
+| `POST /v1/koy-kaydi` | koy kaydı (`derinlik_m`, `dip` isteğe bağlı; foto/derinlik/dip'ten en az biri) | `201 {"kayit_id","durum":"yayinda","kayit":{…}}`, `422 {"hata","kod":"uygunsuz_gorsel"\|"uygunsuz_metin","neden"}`, `400`, `413`, `429` |
+| `GET /v1/kayitlar[?lat=&lon=&r=]` | — (`r` metre) | `200 {"surum":2,"olusturma","kayitlar":[…]}` (`Cache-Control: max-age=60`) |
+| `POST /v1/kayit-sil` | `{"kayit_id","cihaz_anahtari"}` | `200 {"durum":"silindi"}`, `403 {"hata":"Bu kayıt size ait değil"}`, `404` |
+| `POST /v1/sil` | `{"cihaz_anahtari"}` | `200 {"durum":"silindi","adet":n}` |
+| `POST /v1/bildir` | `{"kayit_id","neden","aciklama","cihaz_anahtari"?}` | `202 {"durum":"alindi"}`, `404` |
+| `POST /v1/faydali` | `{"kayit_id","cihaz_anahtari"}` | `200 {"faydali":n,"benim":bool}` (aç/kapa) |
 | `GET /v1/saglik` | — | `200 {"ok":true}` |
+| `/v1/yonetim/*` | `Authorization: Bearer <ADMIN_TOKEN>` | `geri-yukle`, `sil`, `gizliler`, `ice-aktar` |
+
+Kayıt biçimi: `{"id","lat","lon","koy_adi","derinlik_m"(null olabilir),"dip"([] olabilir),"tutuculuk",
+"notlar","tarih":"YYYY-MM","uye":"Üye #<6 hane>","fotolar":[tam https adresleri],"faydali","olusturma":"YYYY-MM-DD"}`.
+16 haneli üye kodu, cihaz anahtarı ve IP hiçbir yanıtta yer almaz.
 
 Hatalar her zaman `{"hata":"<Türkçe mesaj>"}` biçimindedir.

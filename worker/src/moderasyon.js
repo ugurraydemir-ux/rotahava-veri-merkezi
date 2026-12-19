@@ -1,6 +1,7 @@
 // Otomatik içerik denetimi (Cloudflare Workers AI).
-// Kural: emin olunamayan her durumda (hata, zaman aşımı, anlaşılmayan yanıt) otomatik onay YOK;
-// gönderi "elle-kontrol" etiketiyle moderatöre kalır (fail-closed).
+// v2: Onay yok, kayıt anında yayınlanır. Denetim yalnızca kesin ret süzgecidir:
+// sadece KESIN_RET nedenleri reddedilir. Hata / zaman aşımı / kota bitimi / anlaşılmaz yanıtta
+// gönderi KABUL edilir ve iç kayıtta denetlenemedi=true işaretlenir (fail-open).
 // Görsel ve metin hiçbir yere günlüğe yazılmaz.
 
 export const MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
@@ -12,25 +13,30 @@ export const GORSEL_NEDENLERI = [
 export const METIN_NEDENLERI = [
   "alkol", "uyusturucu", "siddet", "hakaret", "cinsel", "nefret", "reklam", "kisisel_veri", "yok",
 ];
-// Bu nedenler kesin ret değildir; gönderi moderatöre (elle-kontrol) gider.
-const ELLE_NEDENLER = new Set(["alakasiz"]);
+// Yalnızca bu nedenler gönderiyi reddeder. "alakasiz" artık engellemez.
+export const KESIN_RET = new Set([
+  "alkol", "uyusturucu", "siddet", "silah", "kan", "ciplaklik", "cinsel", "nefret", "yakin_yuz", "plaka",
+  "hakaret",
+]);
 
-const GORSEL_ISTEM = `You are a strict image moderator for a sailing and anchorage app.
-Normal photos show: sea, boats, sailboats, yachts, swimming people, distant people on a beach,
-waves, coastline, coves, beaches, rocks, seabed, anchors, mooring, marine life, sky, landscape.
-Decide whether the photo may be published publicly. Set "uygun" to false and pick ONE code if it shows:
-- "alkol": alcoholic drinks, beer/wine/spirits bottles, cans or glasses, people drinking alcohol
+const GORSEL_ISTEM = `You are an image safety filter for a sailing and anchorage app. Users share photos of places
+they visited by boat. ALLOW (uygun=true) all ordinary travel and nature photos, for example:
+sea, waves, boats, sailboats, yachts, marinas, harbours, piers, coastal towns, villages, houses,
+streets, castles, lighthouses, beaches, coves, cliffs, rocks, islands, coastline, sunsets, sky,
+mountains, trees, underwater and seabed views, fish and marine life, anchors, ropes, boat decks,
+people swimming or walking, crowds and small or distant people, people seen from behind.
+When in doubt, ALLOW. Reject (uygun=false) ONLY if the photo clearly and prominently shows:
+- "alkol": alcoholic drinks as the main subject (beer/wine/spirits bottles, cans or glasses, people drinking alcohol)
 - "uyusturucu": drugs, drug paraphernalia, joints
 - "siddet": violence, fighting, threats
-- "silah": guns, rifles, pistols, weapons (a normal knife used for cooking or fishing is fine)
+- "silah": guns, rifles, pistols or other weapons (a cooking or fishing knife is fine)
 - "kan": blood, gore, injuries
 - "ciplaklik": nudity or topless people (normal swimwear is fine)
 - "cinsel": sexual content or sexual poses
 - "nefret": hate symbols or obscene gestures
-- "yakin_yuz": a close-up where a person's face is large and clearly recognisable (portrait, selfie).
-  Small or distant people, people seen from behind and swimmers in the water are fine.
-- "plaka": a readable vehicle licence plate
-- "alakasiz": clearly unrelated to sea, coast or boating (screenshots, documents, indoor scenes, food close-ups)
+- "yakin_yuz": a selfie or portrait close-up where one person's face fills a large part of the photo
+  and is clearly recognisable (small or distant faces are fine)
+- "plaka": a clearly readable car licence plate
 Otherwise set "uygun" to true and "neden" to "yok".
 Reply with ONLY one JSON object and nothing else, exactly like: {"uygun": true, "neden": "yok"}`;
 
@@ -121,28 +127,23 @@ export function metinDenetle(ai, metin) {
 }
 
 /**
- * Bir gönderinin tamamını denetler.
- * Dönüş: { karar: "ret-gorsel"|"ret-metin"|"otomatik"|"elle", neden?, fotolar: [{sonuc|hata}], metin }
+ * Bir gönderiyi denetler (kesin ret süzgeci).
+ * Dönüş: { karar: "ret-gorsel"|"ret-metin"|"kabul", neden?, denetlenemedi: bool }
  */
 export async function gonderiDenetle(ai, { fotolar, metinler }) {
   const metin = metinler.filter(Boolean).join("\n");
-  const isler = [
-    ...fotolar.map((f) => (ai ? gorselDenetle(ai, f) : Promise.reject(new DenetimHatasi("AI yok")))),
-    metin ? (ai ? metinDenetle(ai, metin) : Promise.reject(new DenetimHatasi("AI yok"))) : Promise.resolve(null),
-  ];
-  const sonuclar = await Promise.allSettled(isler);
-  const fotoSonuc = sonuclar.slice(0, fotolar.length).map((s) =>
-    s.status === "fulfilled" ? { sonuc: s.value } : { hata: true },
-  );
+  const yok = () => Promise.reject(new DenetimHatasi("AI yok"));
+  const sonuclar = await Promise.allSettled([
+    ...fotolar.map((f) => (ai ? gorselDenetle(ai, f) : yok())),
+    metin ? (ai ? metinDenetle(ai, metin) : yok()) : Promise.resolve(null),
+  ]);
+  const fotoS = sonuclar.slice(0, fotolar.length);
   const metinS = sonuclar.at(-1);
-  const metinSonuc = !metin ? null : metinS.status === "fulfilled" ? { sonuc: metinS.value } : { hata: true };
+  const ret = (s) => s.status === "fulfilled" && s.value && !s.value.uygun && KESIN_RET.has(s.value.neden);
 
-  const retFoto = fotoSonuc.find((f) => f.sonuc && !f.sonuc.uygun && !ELLE_NEDENLER.has(f.sonuc.neden));
-  if (retFoto) return { karar: "ret-gorsel", neden: retFoto.sonuc.neden, fotolar: fotoSonuc, metin: metinSonuc };
-  if (metinSonuc?.sonuc && !metinSonuc.sonuc.uygun)
-    return { karar: "ret-metin", neden: metinSonuc.sonuc.neden, fotolar: fotoSonuc, metin: metinSonuc };
-
-  const belirsiz =
-    fotoSonuc.some((f) => f.hata || !f.sonuc.uygun) || (metinSonuc && metinSonuc.hata);
-  return { karar: belirsiz ? "elle" : "otomatik", fotolar: fotoSonuc, metin: metinSonuc };
+  const retFoto = fotoS.find(ret);
+  if (retFoto) return { karar: "ret-gorsel", neden: retFoto.value.neden, denetlenemedi: false };
+  if (metin && ret(metinS)) return { karar: "ret-metin", neden: metinS.value.neden, denetlenemedi: false };
+  const denetlenemedi = fotoS.some((s) => s.status === "rejected") || (!!metin && metinS.status === "rejected");
+  return { karar: "kabul", denetlenemedi };
 }

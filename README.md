@@ -2,60 +2,60 @@
 
 RotaHava uygulamasının üyeleri, haritada işaretledikleri koylar hakkında bilgi paylaşır:
 **derinlik, dip yapısı** (kum, çamur, kayalık, deniz çayırı, çakıl, karışık), **demir tutuculuğu**,
-kısa **notlar** ve en fazla **3 fotoğraf**. Bu depo, bu bilgilerin toplandığı, denetlendiği ve
-yayınlandığı açık veri merkezidir. Başka bir üye aynı koya gittiğinde önceki kayıtları
+kısa **notlar** ve en fazla **3 fotoğraf**. Bu depo, bu bilgilerin arşivlendiği açık veri
+merkezidir. Başka bir üye aynı koya gittiğinde önceki kayıtları
 uygulamada görür.
 
-Yayınlanan dosya: <https://ugurraydemir-ux.github.io/rotahava-veri-merkezi/index.json>
+- Canlı liste (uygulama bunu kullanır): `GET https://rotahava-veri-merkezi.rotahava-veri-merkezi-worker.workers.dev/v1/kayitlar`
+- Yedek liste (GitHub Pages): <https://ugurraydemir-ux.github.io/rotahava-veri-merkezi/index.json>
+- Fotoğraflar: `https://raw.githubusercontent.com/ugurraydemir-ux/rotahava-veri-merkezi/main/foto/<kayit_id>-<n>.jpg`
 
-## Nasıl çalışır?
+## Nasıl çalışır? (v2: anında yayın, onay yok)
 
 ```
-Uygulama ──► Cloudflare Worker ──► GİZLİ onay deposunda PR (rotahava-veri-merkezi-onay)
-                                        │
-                     Moderatör: Merge = ONAY  /  Close = RET
-                                        │
-              onay deposu main ──► aktar.yml ──► BU DEPO (kayitlar/, foto/)
-                                                    │
-                                   yayin.yml ──► GitHub Pages (index.json) ──► Uygulama
+Uygulama ──► Cloudflare Worker ──► içerik süzgeci (Workers AI)
+                  │                     │ uygunsuz → 422, hiçbir şey saklanmaz
+                  │                     ▼ uygun
+                  ├──► BU DEPO main (kayitlar/, foto/)  ──► yayin.yml ──► Pages (yedek index.json)
+                  └──► canlı depo (Durable Object) ──► GET /v1/kayitlar ──► Uygulama
 ```
 
-1. Üye uygulamada koy bilgisini girer ve gönderir.
+1. Üye uygulamada koy bilgisini girer ve gönderir. Fotoğraf, derinlik veya dip yapısından
+   **en az biri** yeterlidir; diğer alanlar isteğe bağlıdır.
 2. Worker bilgiyi denetler (şema, konum, fotoğraf boyutu, EXIF, e-posta/telefon/bağlantı süzgeci).
-3. **Otomatik içerik denetimi** (Cloudflare Workers AI, `@cf/meta/llama-4-scout-17b-16e-instruct`):
-   her fotoğraf ve not incelenir. Alkol, uyuşturucu, şiddet/silah/kan, çıplaklık/cinsel içerik,
-   nefret sembolü, yakından tanınabilir yüz veya okunabilir plaka varsa gönderi **hiç saklanmadan
-   reddedilir** ve uygulama "Uygunsuz görsel reddedildi" / "Uygunsuz metin reddedildi" mesajını gösterir.
-4. Temiz gönderi **gizli onay deposunda** `otomatik-onay` etiketli bir PR olur ve otomatik kontrol de
-   yeşilse **2 dakika sonra kendiliğinden onaylanır**. Denetim emin olamazsa (hata, zaman aşımı,
-   konu dışı fotoğraf) PR `elle-kontrol` etiketiyle moderatöre kalır.
-5. Onaylanan kayıtlar `aktar.yml` ile bu depoya aktarılır (`kayitlar/` ve `foto/` ayna olarak
-   eşitlenir; silinenler buradan da silinir). Bu depo **onaylanmamış içerik hiç almaz**.
-6. Bu depoda `main` dalına her aktarımda `yayin.yml` iş akışı `index.json` dosyasını yeniden üretir.
-
-Moderasyon, etiketler (`onay-bekliyor`, `silme-talebi`, `bildirim`) ve bildirimler gizli onay
-deposundadır; ayrıntılar oradaki README'de.
+3. **İçerik süzgeci** (Cloudflare Workers AI, `@cf/meta/llama-4-scout-17b-16e-instruct`):
+   yalnızca alkol, uyuşturucu, şiddet, silah, kan, çıplaklık, cinsel içerik, nefret sembolü,
+   yakından tanınabilir yüz veya okunabilir plaka **açıkça** görülürse gönderi reddedilir ve
+   uygulama "Uygunsuz görsel reddedildi" mesajını gösterir. Deniz, tekne, koy, plaj, kıyı, kasaba,
+   liman, marina ve su altı fotoğrafları serbesttir. Süzgeç hata verirse veya kotası biterse
+   gönderi yine kabul edilir (iç kayıtta "denetlenemedi" işareti tutulur).
+4. Uygun gönderi **anında yayındadır**: fotoğraf ve kayıt dosyası bu deponun `main` dalına
+   doğrudan yazılır, kayıt canlı listeye eklenir (birkaç saniye). Onay beklenmez.
+5. **Topluluk denetimi:** Üyeler bir kaydı bildirebilir. **3 farklı** bildirimde (veya tek bir
+   "kişisel veri" bildiriminde) kayıt otomatik gizlenir: bu depodan kaldırılır, kopyası gizli
+   depoya (`rotahava-veri-merkezi-onay`, `gizlenen/<id>/`) taşınır ve orada bir Issue açılır.
+   Yönetici kaydı geri yükleyebilir veya tamamen silebilir (gizli depoda **Actions → Yönetim**).
+6. Üyeler yararlı buldukları kayda **"Faydalı"** oyu verebilir (üye başına bir oy, geri alınabilir).
 
 ## KVKK ve gizlilik
 
 - **Kişisel veri yayınlanmaz.** Kayıtlarda ad, e-posta, telefon, IP adresi veya cihaz kimliği yoktur.
 - Üyeler yalnızca **takma ad üye koduyla** görünür: `Üye #a1b2c3`. Kod, uygulamadaki rastgele
   cihaz anahtarından gizli bir anahtarla (HMAC) türetilir; koddan cihaz anahtarına geri dönülemez.
-  Kayıt dosyalarında 16 haneli `uye_kodu` (silme talebinde doğru kişiyi bulmak için),
-  `index.json` dosyasında yalnızca ilk 6 hane bulunur. Cihaz anahtarı hiçbir yerde saklanmaz.
+  Açık depoda ve API yanıtlarında yalnızca ilk 6 hane bulunur; tam kod (16 hane) yalnızca
+  Worker'ın canlı deposunda, "kaydı sil" ve "Verilerimi sil" eşleştirmesi için tutulur.
+  Cihaz anahtarı hiçbir yerde saklanmaz.
 - IP adresi saklanmaz. Kötüye kullanımı önlemek için yalnızca IP'nin günlük değişen bir özeti,
   **24 saat** ömürlü bir sayaçta tutulur.
 - Fotoğraflar uygulamada **EXIF/konum bilgisinden arındırılır**; sunucu bunu tekrar denetler.
-  Moderatör yüz, plaka ve tekne adı görünen fotoğrafları onaylamaz.
 - Notlarda e-posta, telefon numarası veya internet bağlantısı varsa kayıt reddedilir.
-- **Silme hakkı:** Üye, uygulamadaki "Verilerimi sil" seçeneğiyle tüm kayıtlarının ve fotoğraflarının
-  silinmesini isteyebilir. Bu, gizli onay deposunda bir `silme-talebi` PR'ı açar; moderatör en geç
-  30 gün içinde (tercihen hemen) birleştirir ve silme bu depoya da yansır. Bekleyen gönderiler
-  otomatik kapatılır.
-- **Reddedilen içerik** hiçbir zaman bu açık depoya gelmez; yalnızca gizli onay deposunda kalır
-  ve dalı silinir.
+- **Silme hakkı:** Üye kendi kaydını uygulamadan tek tek silebilir; "Verilerimi sil" seçeneği ise
+  tüm kayıtlarını ve fotoğraflarını **anında** siler (canlı listeden, bu depodan ve gizli depodaki
+  kopyalardan).
+- Kişisel veri içerdiği bildirilen kayıt **tek bildirimde** yayından kaldırılır.
 - **Not:** Silinen kayıtlar yayından ve depodaki güncel dosyalardan kalkar; ancak git geçmişinde ve
-  önceki commit'lerde izi kalabilir. Kişisel veri içerdiği anlaşılan bir içerik için geçmişin
+  önceki commit'lerde izi kalabilir. raw.githubusercontent.com önbelleği nedeniyle silinen bir
+  fotoğrafın adresi birkaç dakika daha açılabilir. Kişisel veri içerdiği anlaşılan bir içerik için geçmişin
   temizlenmesi gerekiyorsa GitHub Destek'ten (Support) "sensitive data removal" istenmelidir.
 - Fotoğraf ve notlar otomatik denetim için Cloudflare Workers AI'da işlenir; denetim sonucu dışında
   hiçbir şey saklanmaz ve görseller günlüğe yazılmaz.
@@ -71,18 +71,19 @@ deposundadır; ayrıntılar oradaki README'de.
 ## Klasör yapısı
 
 ```
-kayitlar/<geohash5>/<kayit_id>.json   Onaylanmış koy kayıtları (yaklaşık 5 km'lik hücrelere göre)
+kayitlar/<geohash5>/<kayit_id>.json   Yayındaki koy kayıtları (yaklaşık 5 km'lik hücrelere göre)
 foto/<kayit_id>-<1..3>.webp|jpg       Kayıt fotoğrafları (en fazla 400 KB, EXIF yok)
 scripts/lib/                          Ortak kurallar (şema, metin süzgeci, fotoğraf denetimi)
 scripts/dogrula.mjs                   Tüm kayıt ve fotoğrafları denetler
-scripts/indeks.mjs                    dist/index.json ve dist/foto/ üretir
-worker/                               Cloudflare Worker (gönderi, silme, bildirim uç noktaları)
+scripts/indeks.mjs                    yedek dist/index.json ve dist/foto/ üretir
+worker/                               Cloudflare Worker (kayıt, liste, silme, bildirim, faydalı)
 worker/KURULUM.md                     Kurulum rehberi (adım adım)
-.github/workflows/yayin.yml           main → doğrula → GitHub Pages yayını
+.github/workflows/yayin.yml           main → doğrula → GitHub Pages (yedek) yayını
 ```
 
-`kayitlar/` ve `foto/` klasörlerini elle değiştirmeyin: bir sonraki aktarımda gizli onay
-deposunun içeriğiyle ezilir. `scripts/` klasörü onay deposunda da aynı tutulmalıdır.
+`kayitlar/` ve `foto/` klasörlerini elle değiştirmeyin: Worker'ın canlı deposuyla uyumsuz kalır.
+Kayıt silmek veya geri yüklemek için gizli depodaki **Yönetim** iş akışını kullanın.
+`scripts/lib/` ve `scripts/dogrula.mjs` gizli depoda da aynı tutulur.
 
 ### Kayıt dosyası örneği
 
@@ -99,13 +100,13 @@ deposunun içeriğiyle ezilir. `scripts/` klasörü onay deposunda da aynı tutu
   "tarih": "2026-07",
   "uye": "Üye #a1b2c3",
   "fotolar": ["foto/20261219-0a1b2c3d-1.webp"],
-  "uye_kodu": "a1b2c3d4e5f60718",
   "olusturma": "2026-12-19",
   "riza_surum": "1.0"
 }
 ```
 
-`uye_kodu`, `olusturma` ve `riza_surum` alanları `index.json` dosyasına konmaz.
+`derinlik_m` boş (`null`), `dip` boş liste olabilir. API ve `index.json` biçiminde
+`fotolar` tam adres (https), ayrıca `faydali` (oy sayısı) bulunur; `riza_surum` yer almaz.
 
 ## Geliştirici
 

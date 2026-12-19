@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { dogrula } from "../../scripts/dogrula.mjs";
 import { indeksOlustur } from "../../scripts/indeks.mjs";
-import { kayitDosyasiOlustur, kayitYolu } from "../../scripts/lib/kayit.js";
+import { icKayitOlustur, dosyaKaydi, kayitYolu } from "../../scripts/lib/kayit.js";
 import { webpTemiz, webpExif } from "./yardimci.js";
 
 const ID = "20261219-0a1b2c3d";
@@ -18,11 +18,11 @@ async function depoKur({ kayitDegistir, foto = webpTemiz() } = {}) {
   await writeFile(path.join(kok, "kayitlar/.gitkeep"), "");
   await writeFile(path.join(kok, "foto/.gitkeep"), "");
   if (kayitDegistir !== null) {
-    const k = kayitDosyasiOlustur(
+    const k = dosyaKaydi(icKayitOlustur(
       { lat: 36.12345, lon: 27.12345, koy_adi: "Kargı", derinlik_m: 7.5, dip: ["kum"], tutuculuk: "iyi",
         notlar: "Sakin", tarih: "2026-07", riza_surum: "1.0" },
       { id: ID, uyeKodu: "a1b2c3d4e5f60718", olusturma: "2026-12-19", fotoTurleri: ["webp"] },
-    );
+    ));
     kayitDegistir?.(k);
     const yol = kayitYolu(ID, 36.12345, 27.12345);
     await mkdir(path.dirname(path.join(kok, yol)), { recursive: true });
@@ -32,13 +32,13 @@ async function depoKur({ kayitDegistir, foto = webpTemiz() } = {}) {
   return kok;
 }
 
-test("boş depo: index.json = {surum:1, kayitlar:[]}", async () => {
+test("boş depo: index.json = {surum:2, kayitlar:[]}", async () => {
   const kok = await depoKur({ kayitDegistir: null });
   const s = await dogrula(kok);
   assert.deepEqual(s.hatalar, []);
   await indeksOlustur(kok, path.join(kok, "dist"));
   const i = JSON.parse(await readFile(path.join(kok, "dist/index.json"), "utf8"));
-  assert.equal(i.surum, 1);
+  assert.equal(i.surum, 2);
   assert.deepEqual(i.kayitlar, []);
   assert.ok(!Number.isNaN(Date.parse(i.olusturma)));
   await rm(kok, { recursive: true });
@@ -47,17 +47,18 @@ test("boş depo: index.json = {surum:1, kayitlar:[]}", async () => {
 test("geçerli kayıt yayın biçimine çevrilir; iç alanlar yayınlanmaz", async () => {
   const kok = await depoKur();
   assert.deepEqual((await dogrula(kok)).hatalar, []);
-  await indeksOlustur(kok, path.join(kok, "dist"));
+  await indeksOlustur(kok, path.join(kok, "dist"), "ornek/veri-merkezi");
   const i = JSON.parse(await readFile(path.join(kok, "dist/index.json"), "utf8"));
   assert.deepEqual(Object.keys(i.kayitlar[0]), [
     "id", "lat", "lon", "koy_adi", "derinlik_m", "dip", "tutuculuk", "notlar", "tarih", "uye", "fotolar",
+    "faydali", "olusturma",
   ]);
   assert.equal(i.kayitlar[0].uye, "Üye #a1b2c3");
   // 16 haneli kod ve iç alanlar yayın dosyasında yok
   const ham = await readFile(path.join(kok, "dist/index.json"), "utf8");
   assert.ok(!ham.includes("a1b2c3d4e5f60718"));
   assert.ok(!ham.includes('"uye_kodu"') && !ham.includes('"riza_surum"'));
-  assert.deepEqual(i.kayitlar[0].fotolar, [`foto/${ID}-1.webp`]);
+  assert.deepEqual(i.kayitlar[0].fotolar, [`https://raw.githubusercontent.com/ornek/veri-merkezi/main/foto/${ID}-1.webp`]);
   await readFile(path.join(kok, `dist/foto/${ID}-1.webp`));
   await rm(kok, { recursive: true });
 });
@@ -94,9 +95,18 @@ test("yanlış klasördeki kayıt ve 400 KB üstü fotoğraf reddedilir", async 
   await rm(kok, { recursive: true });
 });
 
-test("eski 6 haneli uye_kodu kabul edilmez (silme eşleştirmesi 16 hane ister)", async () => {
-  const kok = await depoKur({ kayitDegistir: (k) => ((k.uye_kodu = "a1b2c3"), (k.uye = "Üye #a1b2c3")) });
-  const s = await dogrula(kok);
-  assert.ok(s.hatalar.some((h) => /uye_kodu geçersiz/.test(h)));
+test("kayıt dosyasında uye_kodu (16 hane) bulunamaz; derinlik/dip isteğe bağlı", async () => {
+  let kok = await depoKur({ kayitDegistir: (k) => (k.uye_kodu = "a1b2c3d4e5f60718") });
+  let s = await dogrula(kok);
+  assert.ok(s.hatalar.some((h) => /bilinmeyen alan: uye_kodu/.test(h)));
+  await rm(kok, { recursive: true });
+
+  kok = await depoKur({ kayitDegistir: (k) => ((k.derinlik_m = null), (k.dip = [])) });
+  assert.deepEqual((await dogrula(kok)).hatalar, []);
+  await rm(kok, { recursive: true });
+
+  kok = await depoKur({ kayitDegistir: (k) => ((k.derinlik_m = null), (k.dip = []), (k.fotolar = [])) });
+  s = await dogrula(kok);
+  assert.ok(s.hatalar.some((h) => /en az bir/.test(h)));
   await rm(kok, { recursive: true });
 });
