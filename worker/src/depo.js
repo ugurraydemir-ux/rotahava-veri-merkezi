@@ -6,6 +6,8 @@
 //   s:<gun>:<anahtar> günlük hız sınırı sayaçları (eski günler kendiliğinden temizlenir)
 //   temizlik          son sayaç temizliği günü
 
+import { MAX_KAYIT } from "../../scripts/lib/sabitler.js";
+
 const yanit = (veri, durum = 200) =>
   new Response(JSON.stringify(veri), { status: durum, headers: { "Content-Type": "application/json" } });
 
@@ -19,8 +21,10 @@ export class VeriDeposu {
 
   async fetch(istek) {
     const { islem, ...a } = await istek.json();
-    const f = this[`_${islem}`];
-    if (typeof f !== "function") return yanit({ hata: "bilinmeyen işlem" }, 400);
+    const ad = `_${islem}`;
+    if (typeof islem !== "string" || !Object.hasOwn(VeriDeposu.prototype, ad) || typeof this[ad] !== "function")
+      return yanit({ hata: "bilinmeyen işlem" }, 400);
+    const f = this[ad];
     return yanit(await f.call(this, a));
   }
 
@@ -28,6 +32,12 @@ export class VeriDeposu {
   async _ekle({ kayit }) {
     await this.storage.put(`k:${kayit.id}`, kayit);
     return { ok: true };
+  }
+
+  /** Toplam kayıt kotası (MAX_KAYIT). */
+  async _kota() {
+    const m = await this.storage.list({ prefix: "k:", limit: MAX_KAYIT });
+    return { dolu: m.size >= MAX_KAYIT, sayi: m.size };
   }
 
   async _listele({ gizliler = false }) {
@@ -82,8 +92,14 @@ export class VeriDeposu {
   async _bildir({ id, bildiren, esik, aninda }) {
     const k = await this.storage.get(`k:${id}`);
     if (!k) return { durum: "yok" };
-    const liste = (await this.storage.get(`b:${id}`)) ?? [];
-    if (!liste.includes(bildiren)) liste.push(bildiren);
+    // Eski biçim ("u:<kod>" / "ip:<özet>") nesneye çevrilir.
+    const liste = ((await this.storage.get(`b:${id}`)) ?? []).map((x) =>
+      typeof x === "string" ? (x.startsWith("u:") ? { u: x.slice(2), i: null } : { u: null, i: x.slice(3) }) : x);
+    const yeni = typeof bildiren === "string"
+      ? (bildiren.startsWith("u:") ? { u: bildiren.slice(2), i: null } : { u: null, i: bildiren.slice(3) })
+      : { u: bildiren?.u ?? null, i: bildiren?.i ?? null };
+    const ayni = liste.some((x) => (yeni.u && x.u === yeni.u) || (yeni.i && x.i === yeni.i));
+    if (!ayni) liste.push(yeni);
     await this.storage.put(`b:${id}`, liste);
     const zatenGizli = !!k.gizli;
     let gizlendi = false;
@@ -154,6 +170,11 @@ export class VeriDeposu {
   }
 
   // ---------- hız sınırı ----------
+  /** Sayacı artırmadan okur. */
+  async _sinirOku({ gun, anahtar }) {
+    return { sayi: (await this.storage.get(`s:${gun}:${anahtar}`)) ?? 0 };
+  }
+
   /** sayaclar: [[anahtar, limit], ...]. Biri doluysa { ok:false }, değilse hepsini artırır. */
   async _sinir({ gun, sayaclar }) {
     if ((await this.storage.get("temizlik")) !== gun) {

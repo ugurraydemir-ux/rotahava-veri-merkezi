@@ -20,10 +20,21 @@ export const SINIR = {
   ipGunluk: 30, // IP özeti başına günlük gönderi
   silIpGunluk: 5,
   bildirIpGunluk: 20,
-  faydaliIpGunluk: 300,
+  faydaliIpGunluk: 100,
   kayitSilIpGunluk: 50,
   aisIpGunluk: 3000, // AIS ekranı ~10 sn'de bir yeniler: ~8 saatlik kullanım
+  bildirUyeGunluk: 20, // üye kodu başına günlük bildirim
+  faydaliUyeGunluk: 100,
+  toplamGunluk: 500, // tüm üyeler: günlük yeni kayıt (kötüye kullanım sigortası)
+  yoneticiHataIpGunluk: 10, // yanlış yönetici anahtarı denemesi (IP özeti başına)
 };
+
+// Depo kotası ve liste üst sınırı
+export const MAX_KAYIT = 20000; // canlı depodaki toplam kayıt
+export const MAX_LISTE = 5000; // GET /v1/kayitlar en fazla bu kadar (en yeniler)
+// Fotoğraf piksel sınırı (başlıktan okunur; "piksel bombası" koruması)
+export const MAX_FOTO_KENAR = 4096;
+export const MAX_FOTO_PIKSEL = 16_777_216;
 
 // Açık arşiv deposu (fotoğraf adresleri: raw.githubusercontent.com/<depo>/main/foto/...)
 export const YAYIN_DEPO = "ugurraydemir-ux/rotahava-veri-merkezi";

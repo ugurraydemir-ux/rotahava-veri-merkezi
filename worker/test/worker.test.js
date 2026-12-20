@@ -36,7 +36,7 @@ test("GET /v1/saglik, OPTIONS, 404/405, bozuk JSON, 413", async () => {
   assert.deepEqual((await cagir("/v1/saglik")).veri, { ok: true });
   const o = await worker.fetch(new Request("https://x.dev/v1/koy-kaydi", { method: "OPTIONS" }), env);
   assert.equal(o.status, 204);
-  assert.equal(o.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.equal(o.headers.get("Access-Control-Allow-Origin"), null, "Origin yoksa CORS izni yok");
   assert.equal((await cagir("/v1/yok", {})).durum, 404);
   assert.equal((await cagir("/v1/koy-kaydi")).durum, 405);
   assert.equal((await cagir("/v1/koy-kaydi", "{bozuk")).veri.hata, "Geçersiz JSON.");
@@ -223,6 +223,8 @@ test("bildirim: 3 farklı kişide gizlenir, aynı kişi iki kez sayılmaz, kopya
   await bildir(null, "198.51.100.1");
   assert.equal((await liste()).length, 1, "2 farklı bildirimde hâlâ yayında");
   await bildir(CIHAZ3);
+  assert.equal((await liste()).length, 1, "aynı IP'den yeni cihaz anahtarı ayrı kişi sayılmaz");
+  await bildir(CIHAZ3, "198.51.100.2");
   assert.equal((await liste()).length, 0, "3. farklı bildirimde gizlendi");
   assert.deepEqual(yayinYollari(), []);
   assert.deepEqual(onayYollari(), [`gizlenen/${id}/${id}-1.webp`, `gizlenen/${id}/kayit.json`]);
@@ -230,7 +232,7 @@ test("bildirim: 3 farklı kişide gizlenir, aynı kişi iki kez sayılmaz, kopya
   assert.equal(kopya.gizlenme.neden, "yanlis");
   // Her bildirim bir Issue; sonuncusu gizlendiğini söyler
   const issuelar = gh.cagrilar.filter((c) => c.yontem === "POST" && c.url.endsWith(`${ONAY_DEPO}/issues`));
-  assert.equal(issuelar.length, 4);
+  assert.equal(issuelar.length, 5);
   const son = JSON.parse(issuelar.at(-1).govde);
   assert.deepEqual(son.labels, ["bildirim"]);
   assert.match(son.body, /otomatik gizlendi/);

@@ -20,17 +20,43 @@ import {
   icKayitOlustur, dosyaKaydi, apiKaydi, kayitYolu, kayitDosyasiDogrula,
 } from "../../scripts/lib/kayit.js";
 import {
-  MAX_GOVDE_BAYT, SINIR, ETIKET, GIZLEME_ESIGI, KAYIT_ID_RE, UYE_KODU_RE,
+  MAX_GOVDE_BAYT, SINIR, ETIKET, GIZLEME_ESIGI, KAYIT_ID_RE, UYE_KODU_RE, MAX_LISTE,
 } from "../../scripts/lib/sabitler.js";
 
 export { VeriDeposu };
 
+// CORS: yalnız izinli kökenler (yerel geliştirme + IZINLI_KOKENLER). Mobil uygulama Origin göndermez.
 const CORS = {
-  "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
   "Access-Control-Max-Age": "86400",
 };
+
+const YEREL_KOKEN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/;
+export function kokenIzinli(koken, env) {
+  if (!koken || koken.length > 200) return false;
+  if (YEREL_KOKEN_RE.test(koken)) return true;
+  return String(env?.IZINLI_KOKENLER || "").split(",").map((s) => s.trim()).filter(Boolean).includes(koken);
+}
+
+// Tüm yanıtlara eklenen güvenlik başlıkları (API yalnız JSON döndürür; HTML yok).
+const GUVENLIK = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+  "X-Frame-Options": "DENY",
+};
+
+function sertlestir(y, istek, env) {
+  const r = new Response(y.body, y);
+  for (const [a, d] of Object.entries(GUVENLIK)) r.headers.set(a, d);
+  r.headers.delete("Access-Control-Allow-Origin");
+  const koken = istek.headers.get("Origin");
+  if (kokenIzinli(koken, env)) r.headers.set("Access-Control-Allow-Origin", koken);
+  r.headers.append("Vary", "Origin");
+  return r;
+}
 
 function json(veri, durum = 200, ek = {}) {
   return new Response(JSON.stringify(veri), {
@@ -73,6 +99,19 @@ async function sinirUygula(depo, sayaclar) {
     throw new IstekHatasi(429, "Günlük sınıra ulaştınız. Lütfen yarın tekrar deneyin.", {
       "Retry-After": String(geceYarisinaSaniye()),
     });
+}
+
+async function hizDenetle(istek, env) {
+  const b = istek.method === "POST" ? env.YAZMA_HIZ : env.OKUMA_HIZ;
+  if (!b || typeof b.limit !== "function") return;
+  let sonuc;
+  try {
+    sonuc = await b.limit({ key: await ipAnahtari(env, istek) });
+  } catch (e) {
+    console.error("hiz siniri:", e?.name, e?.message);
+    return; // sınır hizmeti yanıt vermezse günlük DO sayaçları yine korur
+  }
+  if (!sonuc.success) throw new IstekHatasi(429, "Çok fazla istek. Lütfen biraz bekleyin.", { "Retry-After": "60" });
 }
 
 async function ipAnahtari(env, istek) {
@@ -133,7 +172,8 @@ async function koyKaydi(istek, env, depo) {
   const { veri, cihazAnahtari, fotolar } = koyKaydiDogrula(g);
   const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
   const ipH = await ipAnahtari(env, istek);
-  await sinirUygula(depo, [[`ip:${ipH}`, SINIR.ipGunluk], [`u:${kod}`, SINIR.uyeGunluk]]);
+  await sinirUygula(depo, [[`ip:${ipH}`, SINIR.ipGunluk], [`u:${kod}`, SINIR.uyeGunluk], ["toplam", SINIR.toplamGunluk]]);
+  if ((await depo("kota", {})).dolu) hata(507, "Veri merkezi kapasitesi doldu. Lütfen daha sonra tekrar deneyin.");
 
   // Kesin ret süzgeci. Uygunsuzsa hiçbir şey saklanmaz.
   const denetim = await gonderiDenetle(env.AI, { fotolar, metinler: [veri.koy_adi, veri.notlar] });
@@ -190,6 +230,7 @@ async function kayitlar(istek, env, depo, ctx) {
   const secilen = liste
     .filter((k) => !k.gizli && (!filtre || mesafeM(filtre.lat, filtre.lon, k.lat, k.lon) <= filtre.r))
     .sort((a, b) => (a.id < b.id ? 1 : -1))
+    .slice(0, MAX_LISTE)
     .map((k) => apiKaydi(k, env.YAYIN_REPO));
   const y = json(
     { surum: 2, olusturma: new Date().toISOString(), kayitlar: secilen },
@@ -230,8 +271,10 @@ async function uyeSil(istek, env, depo) {
 async function bildir(istek, env, depo) {
   const b = bildirDogrula(await govdeOku(istek));
   const ipH = await ipAnahtari(env, istek);
-  await sinirUygula(depo, [[`bildir:${ipH}`, SINIR.bildirIpGunluk]]);
-  const bildiren = b.cihazAnahtari ? `u:${await uyeKodu(env.HMAC_SECRET, b.cihazAnahtari)}` : `ip:${ipH}`;
+  const kod = b.cihazAnahtari ? await uyeKodu(env.HMAC_SECRET, b.cihazAnahtari) : null;
+  await sinirUygula(depo, [[`bildir:${ipH}`, SINIR.bildirIpGunluk], ...(kod ? [[`bu:${kod}`, SINIR.bildirUyeGunluk]] : [])]);
+  // Farklı bildiren: hem üye kodu hem (günlük) IP özeti farklı olmalı; tek IP'den çok cihaz anahtarı sayılmaz.
+  const bildiren = { u: kod, i: ipH };
   const r = await depo("bildir", {
     id: b.kayit_id, bildiren, esik: GIZLEME_ESIGI, aninda: b.neden === "kisisel_veri",
   });
@@ -258,7 +301,7 @@ async function bildir(istek, env, depo) {
 async function faydali(istek, env, depo) {
   const { kayit_id, cihazAnahtari } = kayitVeCihazDogrula(await govdeOku(istek));
   const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
-  await sinirUygula(depo, [[`fay:${await ipAnahtari(env, istek)}`, SINIR.faydaliIpGunluk]]);
+  await sinirUygula(depo, [[`fay:${await ipAnahtari(env, istek)}`, SINIR.faydaliIpGunluk], [`fu:${kod}`, SINIR.faydaliUyeGunluk]]);
   const r = await depo("faydali", { id: kayit_id, uyeKodu: kod });
   if (r.durum === "yok") hata(404, "Kayıt bulunamadı.");
   await onbellekSil(istek);
@@ -411,13 +454,26 @@ async function aisAra(istek, env, depo) {
 }
 
 // ---------- Yönetici uç noktaları (Authorization: Bearer <ADMIN_TOKEN>) ----------
-function yoneticiMi(istek, env) {
+// Karşılaştırma iki SHA-256 özeti üzerinde sabit sürede yapılır (uzunluk da sızmaz).
+const ozet = async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+export async function yoneticiMi(istek, env) {
   const beklenen = env.ADMIN_TOKEN || "";
-  const gelen = (istek.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!beklenen || gelen.length !== beklenen.length) return false;
+  const baslik = istek.headers.get("Authorization") || "";
+  if (beklenen.length < 32 || !/^Bearer\s+/i.test(baslik)) return false;
+  const [a, b] = await Promise.all([ozet(beklenen), ozet(baslik.replace(/^Bearer\s+/i, ""))]);
   let fark = 0;
-  for (let i = 0; i < beklenen.length; i++) fark |= beklenen.charCodeAt(i) ^ gelen.charCodeAt(i);
+  for (let i = 0; i < a.length; i++) fark |= a[i] ^ b[i];
   return fark === 0;
+}
+
+/** Yanlış anahtar denemeleri IP özeti başına günde SINIR.yoneticiHataIpGunluk ile sınırlı. */
+async function yoneticiDenetle(istek, env, depo) {
+  const sayac = `yh:${await ipAnahtari(env, istek)}`;
+  const { sayi } = await depo("sinirOku", { gun: gunDamgasi(), anahtar: sayac });
+  if (sayi >= SINIR.yoneticiHataIpGunluk) hata(429, "Çok fazla hatalı deneme.");
+  if (await yoneticiMi(istek, env)) return;
+  await sinirUygula(depo, [[sayac, SINIR.yoneticiHataIpGunluk]]);
+  hata(401, "Yetkisiz.");
 }
 
 const idAl = (g) => {
@@ -516,12 +572,14 @@ async function yonlendir(istek, env, ctx) {
   if (aisM) {
     if (istek.method !== "GET") return hataYaniti(405, "Bu yöntem desteklenmiyor.");
     ortamiDenetle(env);
+    await hizDenetle(istek, env);
     return (aisM[1] === "gemi" ? aisGemi : aisIz)(istek, env, depoIstemcisi(env), aisM[2]);
   }
   const anahtar = `${istek.method} ${pathname}`;
   let isleyici = YOLLAR[anahtar];
   if (!isleyici && YONETIM[anahtar]) {
-    if (!yoneticiMi(istek, env)) return hataYaniti(401, "Yetkisiz.");
+    ortamiDenetle(env);
+    await yoneticiDenetle(istek, env, depoIstemcisi(env));
     isleyici = YONETIM[anahtar];
   }
   if (!isleyici) {
@@ -529,11 +587,17 @@ async function yonlendir(istek, env, ctx) {
     return yolVar ? hataYaniti(405, "Bu yöntem desteklenmiyor.") : hataYaniti(404, "Bulunamadı.");
   }
   ortamiDenetle(env);
+  await hizDenetle(istek, env);
   return isleyici(istek, env, depoIstemcisi(env), ctx);
 }
 
 export default {
   async fetch(istek, env, ctx) {
+    return sertlestir(await isle(istek, env, ctx), istek, env);
+  },
+};
+
+async function isle(istek, env, ctx) {
     try {
       return await yonlendir(istek, env, ctx);
     } catch (e) {
@@ -546,5 +610,4 @@ export default {
       console.error("beklenmeyen hata:", e && e.name, e && e.message);
       return hataYaniti(500, "Sunucu hatası. Lütfen daha sonra tekrar deneyin.");
     }
-  },
-};
+}

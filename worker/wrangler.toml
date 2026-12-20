@@ -5,6 +5,8 @@ name = "rotahava-veri-merkezi"
 main = "src/index.js"
 compatibility_date = "2025-12-01"
 workers_dev = true
+# Sürüm önizleme adresleri (*-rotahava-veri-merkezi.*.workers.dev) kapalı: tek giriş noktası workers.dev.
+preview_urls = false
 
 # KVKK: istek günlükleri (IP vb.) Cloudflare tarafında saklanmasın.
 [observability]
@@ -22,6 +24,9 @@ YAYIN_URL = "https://ugurraydemir-ux.github.io/rotahava-veri-merkezi/index.json"
 AIS_SAGLAYICI = "openwaters"
 # Yayınlanmayacak kayıt kaynakları (virgülle). aisstream: yeniden kullanım koşulu yayımlanmamış, 31.12.2026'da kapanıyor.
 AIS_HARIC_KAYNAKLAR = "aisstream"
+# Tarayıcıdan erişime izin verilen kökenler (virgülle). localhost/127.0.0.1 her zaman izinli.
+# Mobil uygulama Origin göndermez, etkilenmez. Web sürümü yayınlanırsa adresini buraya ekleyin.
+IZINLI_KOKENLER = ""
 
 # Eski hız sınırı deposu (v1). v2'de kullanılmıyor; geri dönüş için duruyor.
 [[kv_namespaces]]
@@ -41,6 +46,17 @@ new_sqlite_classes = ["VeriDeposu"]
 # Model: @cf/meta/llama-4-scout-17b-16e-instruct (src/moderasyon.js)
 [ai]
 binding = "AI"
+
+# Dakikalık patlama sınırı (IP özeti başına; Cloudflare Rate Limiting). Günlük sınırlar DO sayaçlarındadır.
+[[ratelimits]]
+name = "YAZMA_HIZ"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "OKUMA_HIZ"
+namespace_id = "1002"
+simple = { limit = 300, period = 60 }
 
 # v2'de zamanlanmış iş yok (otomatik onay kaldırıldı).
 [triggers]
