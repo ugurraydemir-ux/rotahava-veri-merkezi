@@ -1,52 +1,57 @@
-# İmzalı yazma istekleri (RotaHava Veri Merkezi)
+# İmzalı yazma istekleri — açık anahtar modeli (RotaHava Veri Merkezi)
 
-Amaç: tekrar (replay) saldırısını ve gövdenin yolda değiştirilmesini önlemek. Okumalar (GET) imzalanmaz.
-
-## Hangi istekler
-Tüm `POST /v1/...` üye uç noktaları: `koy-kaydi`, `kayit-sil`, `sil`, `faydali`, `bildir`.
-Gövdesinde `cihaz_anahtari` olmayan anonim `bildir` imzasız kabul edilir. Yönetici uçları kapsam dışı.
+Sürüm 2 (APK 21). Önceki "tohumla imza" taslağının yerine geçer.
+Amaç: cihazın gizli anahtarı telefondan **hiç çıkmaz**; tekrar (replay) ve gövde değiştirme engellenir.
 
 ## Anahtar
-`cihaz_anahtari` (mevcut, 64 küçük hex = 32 bayt) **Ed25519 tohumu (seed)** olarak kullanılır:
-`anahtarCifti = Ed25519.fromSeed(hexDecode(cihaz_anahtari))`. Yeni anahtar üretilmez, kayıt gerekmez.
+- Tohum: mevcut `cihaz_anahtari` (64 küçük hex = 32 bayt). Telefonda kalır.
+- `anahtarCifti = Ed25519.fromSeed(hexDecode(cihaz_anahtari))`
+  (Dart: `Ed25519().newKeyPairFromSeed(seed32)`, `package:cryptography`).
+- Açık anahtar: 32 bayt, base64url **dolgusuz** (43 karakter).
+- Sunucu üye kimliği: `HMAC(HMAC_SECRET, "acik|" + açıkAnahtar)` ilk 16 hex (dışarıdan hesaplanamaz; dışarı verilmez).
+
+## Hangi istekler
+Tüm üye `POST`'ları: `/v1/koy-kaydi`, `/v1/kayit-sil`, `/v1/sil`, `/v1/faydali`, `/v1/bildir`, `/v1/anahtar-tasi`.
+GET istekleri imzalanmaz. Anonim `bildir` (kimliksiz) imzasız gönderilebilir.
+**İmzalı isteğin gövdesinde `cihaz_anahtari` OLMAZ** (varsa 400). Tek istisna: `/v1/anahtar-tasi`.
 
 ## Başlıklar
 | Başlık | Değer |
 |---|---|
-| `X-RH-Zaman` | Unix zamanı, milisaniye, 13 hane (ör. `1766236800000`) |
-| `X-RH-Nonce` | En az 16 rastgele bayt, base64url **dolgusuz** (22–128 karakter, `[A-Za-z0-9_-]`) |
-| `X-RH-Imza` | 64 baytlık Ed25519 imzası, base64url **dolgusuz** (86 karakter) |
+| `X-RH-Acik` | Açık anahtar, base64url dolgusuz (43 karakter) |
+| `X-RH-Zaman` | Unix zamanı, ms, 13 hane |
+| `X-RH-Nonce` | ≥16 rastgele bayt, base64url dolgusuz (22–128 karakter, `[A-Za-z0-9_-]`) |
+| `X-RH-Imza` | Ed25519 imzası (64 bayt), base64url dolgusuz (86 karakter) |
 
-## İmzalanan metin (UTF-8, ayraç `\n`, sonda `\n` yok)
+## İmzalanan metin (UTF-8, `\n` ile, sonda `\n` yok)
 ```
 POST
-/v1/koy-kaydi
+/v1/faydali
 <X-RH-Zaman>
 <X-RH-Nonce>
-<sha256(gövde baytları), küçük hex, 64 karakter>
+<sha256(gönderilen gövde baytları), küçük hex>
 ```
-- Yol: yalnız path, sorgu dizesi yok.
-- Gövde: sunucuya **gönderilen baytların aynısı** (önce JSON'u bir kez dizgeye çevirin, aynı baytları hem özetleyin hem gönderin).
+Yol: yalnız path. Gövde: JSON'u bir kez dizgeye çevirin; aynı baytları hem özetleyin hem gönderin.
 
 ## Sunucu kuralları
-- Zaman penceresi: sunucu saatine göre ±5 dakika (`zaman_disi`).
-- Nonce: 10 dakika saklanır; aynı nonce ikinci kez → `nonce_tekrar`.
-- Karşılaştırma sabit sürelidir. Hata nedenleri: `eksik_baslik`, `zaman_bicim`, `zaman_disi`, `nonce_bicim`,
-  `imza_bicim`, `anahtar_yok`, `imza_hatali`, `nonce_tekrar`.
-- Yanıt başlığı `X-RH-Imza-Durum`: `yok` | `gecerli` | `gecersiz:<neden>` (istemci testi için).
+- Doğrulama: `crypto.subtle.verify("Ed25519", açıkAnahtar, imza, metin)`.
+- Zaman ±5 dk; nonce 10 dk saklanır, tekrar → `nonce_tekrar`. Her istekte (yeniden denemede de) yeni nonce.
+- İmza başlığı varsa ve geçersizse **her kipte** 401 `{"kod":"imza_gecersiz","neden":...}`.
+  Nedenler: `eksik_baslik`, `zaman_bicim`, `zaman_disi`, `nonce_bicim`, `imza_bicim`, `acik_bicim`, `imza_hatali`, `nonce_tekrar`.
+- Yanıt başlığı `X-RH-Imza-Durum`: `yok` | `gecerli` | `gecersiz:<neden>`.
+
+## Taşıma (eski kayıtların sahipliği) — `POST /v1/anahtar-tasi`
+- APK 21 ilk açılışta **bir kez** gönderir: gövde `{"cihaz_anahtari":"<eski 64 hex>"}`, yeni anahtarla imzalı.
+- Sunucu eski üyenin tüm kayıtlarını ve faydalı oylarını yeni kimliğe bağlar. Yanıt `200 {"durum":"tasindi","adet":n}`.
+- Tekrarı zararsızdır (`adet: 0`). Eski anahtar başka bir açık anahtara taşınmışsa 409.
+- Taşımadan sonra o eski `cihaz_anahtari` ile gelen istekler 401 `{"kod":"anahtar_tasindi"}`.
+- Uygulama 200 (veya 409 dışı başarı) alınca "taşındı" bayrağını saklar ve bir daha göndermez.
+- Not: taşınan üyenin herkese açık etiketi ("Üye #xxxxxx") API'de yeni koda göre değişir; GitHub arşivindeki eski kayıt dosyaları eski etiketi korur.
 
 ## Geçiş
-- `IMZA_ZORUNLU = "false"` (şimdi): yalnız kaydedilir, hiçbir istek reddedilmez; eski APK'lar çalışır.
-- `IMZA_ZORUNLU = "true"`: imzasız (cihaz_anahtari içeren) istek → 401 `{"kod":"imza_gerekli"}`,
-  geçersiz imza → 401 `{"kod":"imza_gecersiz","neden":...}`. Uygulama `imza_gerekli` gelince "Lütfen güncelleyin" göstermeli.
-- Uygulama, 401 `zaman_disi` alırsa saat farkını yanıtın `Date` başlığından düzeltip bir kez yeniden denemeli (yeni nonce ile).
+- `IMZA_ZORUNLU = "false"` (şimdi): eski APK'lar (gövdede `cihaz_anahtari`, imzasız) çalışır; imzalı istekler tam doğrulanır.
+- `IMZA_ZORUNLU = "true"`: gövdesinde `cihaz_anahtari` olan her istek (taşıma hariç) 401 `{"kod":"imza_gerekli"}` → uygulama "Lütfen güncelleyin" göstermeli.
+- `zaman_disi` alınırsa saat farkını yanıtın `Date` başlığından düzeltip yeni nonce ile bir kez yeniden deneyin.
+- 429 (`Retry-After: 60`): IP başına dakikada 100 okuma / 20 yazma; geri çekilin.
 
-## Örnek (JavaScript / WebCrypto)
-```js
-const pkcs8 = Uint8Array.from([0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20, ...seed32]);
-const k = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
-const metin = ["POST", "/v1/faydali", zaman, nonce, sha256hex(govdeBayt)].join("\n");
-const imza = b64url(await crypto.subtle.sign("Ed25519", k, new TextEncoder().encode(metin)));
-```
-Dart: `package:cryptography` → `Ed25519().newKeyPairFromSeed(seed32)`, `sign(utf8.encode(metin), keyPair: ...)`.
-Başvuru uygulaması: `worker/src/imza.js` (`imzala`, `imzaMetni`, `govdeOzeti`).
+Başvuru uygulaması: `worker/src/imza.js` (`acikAnahtar`, `imzala`, `imzaMetni`, `govdeOzeti`), testler `worker/test/imza.test.js`.

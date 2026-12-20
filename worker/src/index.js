@@ -3,9 +3,9 @@
 // açık deponun main dalına commit'lenir. Gizlenen kayıtlar gizli depoya (gizlenen/<id>/) taşınır.
 // KVKK: cihaz_anahtari ve IP hiçbir yere yazılmaz; uye_kodu (16 hex) asla dışarı verilmez.
 import {
-  koyKaydiDogrula, silDogrula, bildirDogrula, kayitVeCihazDogrula, IstekHatasi,
+  koyKaydiDogrula, silDogrula, bildirDogrula, kayitVeCihazDogrula, tasiDogrula, IstekHatasi,
 } from "./dogrulama.js";
-import { uyeKodu, ipOzeti, gunDamgasi, tarihDamgasi, kayitIdUret, geceYarisinaSaniye } from "./kimlik.js";
+import { uyeKodu, acikUyeKodu, ipOzeti, gunDamgasi, tarihDamgasi, kayitIdUret, geceYarisinaSaniye } from "./kimlik.js";
 import { GitHub } from "./github.js";
 import { gonderiDenetle } from "./moderasyon.js";
 import { VeriDeposu, depoIstemcisi } from "./depo.js";
@@ -140,20 +140,63 @@ async function imzaAsamasi(istek, env, depo, kutu) {
   }
   const h = istek.headers;
   const simdi = Date.now();
+  const yol = new URL(istek.url).pathname;
+  const tasima = yol === "/v1/anahtar-tasi";
   let s = await imzaDenetle({
-    yontem: istek.method, yol: new URL(istek.url).pathname,
-    zaman: h.get("X-RH-Zaman"), nonce: h.get("X-RH-Nonce"), imza: h.get("X-RH-Imza"),
-    govdeBayt: bayt, cihazAnahtari: cihaz, simdi,
+    yontem: istek.method, yol,
+    zaman: h.get("X-RH-Zaman"), nonce: h.get("X-RH-Nonce"), imza: h.get("X-RH-Imza"), acik: h.get("X-RH-Acik"),
+    govdeBayt: bayt, simdi,
   });
   if (s.durum === "gecerli" && !(await depo("nonce", { nonce: s.nonce, simdi, ttlMs: NONCE_TTL_MS })).yeni)
     s = { durum: "gecersiz", neden: "nonce_tekrar" };
   kutu.imza = s.neden ? `${s.durum}:${s.neden}` : s.durum;
   console.log("imza:", kutu.imza);
-  if (String(env.IMZA_ZORUNLU).toLowerCase() === "true") {
-    if (s.durum === "gecersiz") throw new IstekHatasi(401, "İstek imzası geçersiz.", undefined, { kod: "imza_gecersiz", neden: s.neden });
-    if (s.durum === "yok" && cihaz) throw new IstekHatasi(401, "İstek imzası gerekli. Lütfen uygulamayı güncelleyin.", undefined, { kod: "imza_gerekli" });
+  const zorunlu = String(env.IMZA_ZORUNLU).toLowerCase() === "true";
+  const gecersiz = () => new IstekHatasi(401, "İstek imzası geçersiz.", undefined, { kod: "imza_gecersiz", neden: s.neden });
+  const gerekli = () => new IstekHatasi(401, "İstek imzası gerekli. Lütfen uygulamayı güncelleyin.", undefined, { kod: "imza_gerekli" });
+  if (tasima) {
+    // Taşıma her kipte yeni anahtarla imzalı olmalı; eski anahtar gövdede yalnız bu kez gelir.
+    if (s.durum === "gecersiz") throw gecersiz();
+    if (s.durum === "yok") throw gerekli();
+  } else {
+    // Açık anahtarlı istek gizli anahtarı göndermemeli (sızıntı ve kimlik karışıklığı).
+    if (s.durum !== "yok" && cihaz) hata(400, "İmzalı istekte cihaz_anahtari gönderilmez.");
+    if (s.durum === "gecersiz") throw gecersiz(); // açık anahtar doğrulanmadan kimlik kabul edilmez (her kipte)
+    if (zorunlu && cihaz) throw new IstekHatasi(401, "Eski anahtar yöntemi kapatıldı. Lütfen uygulamayı güncelleyin.", undefined, { kod: "imza_gerekli" });
   }
-  return new Request(istek.url, { method: istek.method, headers: istek.headers, body: bayt });
+  const yeni = new Request(istek.url, { method: istek.method, headers: istek.headers, body: bayt });
+  if (s.durum === "gecerli") KIMLIK.set(yeni, { acikKod: await acikUyeKodu(env.HMAC_SECRET, s.acik) });
+  return yeni;
+}
+
+// İstek başına doğrulanmış kimlik (imza aşaması → işleyici).
+const KIMLIK = new WeakMap();
+
+/** Üye kodu: imzalıysa açık anahtardan; değilse (eski APK) cihaz_anahtari'ndan. Taşınmış eski anahtar reddedilir. */
+async function uyeKimligi(istek, env, depo, cihazAnahtari, { istege = false } = {}) {
+  const k = KIMLIK.get(istek);
+  if (k?.acikKod) return k.acikKod;
+  if (!cihazAnahtari) {
+    if (istege) return null;
+    hata(400, "cihaz_anahtari veya istek imzası gerekli.");
+  }
+  const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
+  if ((await depo("tasinmaDurumu", { eski: kod })).yeni)
+    throw new IstekHatasi(401, "Bu cihaz anahtarı yeni imza anahtarına taşındı. Lütfen uygulamayı güncelleyin.", undefined, { kod: "anahtar_tasindi" });
+  return kod;
+}
+
+// ---------- POST /v1/anahtar-tasi (bir kez: eski cihaz_anahtari → açık anahtar) ----------
+async function anahtarTasi(istek, env, depo) {
+  const { cihazAnahtari } = tasiDogrula(await govdeOku(istek));
+  const yeni = KIMLIK.get(istek)?.acikKod;
+  if (!yeni) hata(401, "İstek imzası gerekli.");
+  await sinirUygula(depo, [[`tasi:${await ipAnahtari(env, istek)}`, SINIR.tasiIpGunluk]]);
+  const eski = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
+  const r = await depo("anahtarTasi", { eski, yeni });
+  if (r.durum === "baska") hata(409, "Bu cihaz anahtarı başka bir imza anahtarına taşınmış.");
+  await onbellekSil(istek);
+  return json({ durum: "tasindi", adet: r.adet });
 }
 
 async function ipAnahtari(env, istek) {
@@ -212,7 +255,7 @@ async function gizle(env, k, neden) {
 async function koyKaydi(istek, env, depo) {
   const g = await govdeOku(istek);
   const { veri, cihazAnahtari, fotolar } = koyKaydiDogrula(g);
-  const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
+  const kod = await uyeKimligi(istek, env, depo, cihazAnahtari);
   const ipH = await ipAnahtari(env, istek);
   await sinirUygula(depo, [[`ip:${ipH}`, SINIR.ipGunluk], [`u:${kod}`, SINIR.uyeGunluk], ["toplam", SINIR.toplamGunluk]]);
   if ((await depo("kota", {})).dolu) hata(507, "Veri merkezi kapasitesi doldu. Lütfen daha sonra tekrar deneyin.");
@@ -286,7 +329,7 @@ async function kayitlar(istek, env, depo, ctx) {
 // ---------- POST /v1/kayit-sil ----------
 async function kayitSil(istek, env, depo) {
   const { kayit_id, cihazAnahtari } = kayitVeCihazDogrula(await govdeOku(istek));
-  const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
+  const kod = await uyeKimligi(istek, env, depo, cihazAnahtari);
   await sinirUygula(depo, [[`ks:${await ipAnahtari(env, istek)}`, SINIR.kayitSilIpGunluk]]);
   const { kayit } = await depo("getir", { id: kayit_id });
   if (!kayit) hata(404, "Kayıt bulunamadı.");
@@ -300,7 +343,7 @@ async function kayitSil(istek, env, depo) {
 // ---------- POST /v1/sil (üyenin tüm kayıtları) ----------
 async function uyeSil(istek, env, depo) {
   const { cihazAnahtari } = silDogrula(await govdeOku(istek));
-  const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
+  const kod = await uyeKimligi(istek, env, depo, cihazAnahtari);
   await sinirUygula(depo, [[`sil:${await ipAnahtari(env, istek)}`, SINIR.silIpGunluk]]);
   const { kayitlar: liste } = await depo("uyeKayitlari", { uyeKodu: kod });
   await arsivdenKaldir(env, liste, `Üye verileri silindi (${liste.length} kayıt)`);
@@ -313,7 +356,7 @@ async function uyeSil(istek, env, depo) {
 async function bildir(istek, env, depo) {
   const b = bildirDogrula(await govdeOku(istek));
   const ipH = await ipAnahtari(env, istek);
-  const kod = b.cihazAnahtari ? await uyeKodu(env.HMAC_SECRET, b.cihazAnahtari) : null;
+  const kod = await uyeKimligi(istek, env, depo, b.cihazAnahtari, { istege: true });
   await sinirUygula(depo, [[`bildir:${ipH}`, SINIR.bildirIpGunluk], ...(kod ? [[`bu:${kod}`, SINIR.bildirUyeGunluk]] : [])]);
   // Farklı bildiren: hem üye kodu hem (günlük) IP özeti farklı olmalı; tek IP'den çok cihaz anahtarı sayılmaz.
   const bildiren = { u: kod, i: ipH };
@@ -342,7 +385,7 @@ async function bildir(istek, env, depo) {
 // ---------- POST /v1/faydali ----------
 async function faydali(istek, env, depo) {
   const { kayit_id, cihazAnahtari } = kayitVeCihazDogrula(await govdeOku(istek));
-  const kod = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
+  const kod = await uyeKimligi(istek, env, depo, cihazAnahtari);
   await sinirUygula(depo, [[`fay:${await ipAnahtari(env, istek)}`, SINIR.faydaliIpGunluk], [`fu:${kod}`, SINIR.faydaliUyeGunluk]]);
   const r = await depo("faydali", { id: kayit_id, uyeKodu: kod });
   if (r.durum === "yok") hata(404, "Kayıt bulunamadı.");
@@ -593,6 +636,7 @@ const YOLLAR = {
   "POST /v1/sil": uyeSil,
   "POST /v1/bildir": bildir,
   "POST /v1/faydali": faydali,
+  "POST /v1/anahtar-tasi": anahtarTasi,
   "GET /v1/ais": ais,
   "GET /v1/ais/ara": aisAra,
 };

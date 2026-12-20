@@ -141,7 +141,7 @@ test("sil ve bildir gövdeleri", () => {
   assert.equal(bildirDogrula({ kayit_id: "20261219-0a1b2c3d", neden: "diger", cihaz_anahtari: CIHAZ }).cihazAnahtari, CIHAZ);
   assert.throws(() => bildirDogrula({ kayit_id: "20261219-0a1b2c3d", neden: "diger", cihaz_anahtari: "kisa" }), IstekHatasi);
   assert.equal(kayitVeCihazDogrula({ kayit_id: "20261219-0a1b2c3d", cihaz_anahtari: CIHAZ }).kayit_id, "20261219-0a1b2c3d");
-  assert.throws(() => kayitVeCihazDogrula({ kayit_id: "20261219-0a1b2c3d" }), IstekHatasi);
+  assert.equal(kayitVeCihazDogrula({ kayit_id: "20261219-0a1b2c3d" }).cihazAnahtari, null, "imzalı istekte anahtar yok; kimliği işleyici ister");
   assert.throws(() => kayitVeCihazDogrula({ kayit_id: "../x", cihaz_anahtari: CIHAZ }), IstekHatasi);
   assert.throws(() => bildirDogrula({ kayit_id: "x", neden: "yanlis" }), IstekHatasi);
   assert.throws(() => bildirDogrula({ kayit_id: "20261219-0a1b2c3d", neden: "baska" }), IstekHatasi);

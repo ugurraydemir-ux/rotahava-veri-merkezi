@@ -190,6 +190,30 @@ export class VeriDeposu {
     return { ok: true };
   }
 
+  // ---------- anahtar taşıma (cihaz_anahtari → açık anahtar) ----------
+  async _tasinmaDurumu({ eski }) {
+    return { yeni: (await this.storage.get(`t:${eski}`)) ?? null };
+  }
+
+  /** Eski üye kodunun kayıtlarını ve faydalı oylarını yeni koda bağlar; eski kod bundan sonra reddedilir. */
+  async _anahtarTasi({ eski, yeni }) {
+    const t = await this.storage.get(`t:${eski}`);
+    if (t) return t === yeni ? { durum: "tasindi", adet: 0, zaten: true } : { durum: "baska" };
+    let adet = 0;
+    for (const k of (await this.storage.list({ prefix: "k:" })).values()) {
+      if (k.uye_kodu !== eski) continue;
+      k.uye_kodu = yeni;
+      await this.storage.put(`k:${k.id}`, k);
+      adet++;
+    }
+    for (const [a, liste] of await this.storage.list({ prefix: "f:" })) {
+      if (!liste.includes(eski)) continue;
+      await this.storage.put(a, [...new Set(liste.map((x) => (x === eski ? yeni : x)))]);
+    }
+    await this.storage.put(`t:${eski}`, yeni);
+    return { durum: "tasindi", adet };
+  }
+
   // ---------- imzalı istek: nonce tekrarı ----------
   /** Nonce ilk kez görülüyorsa kaydeder (ttlMs). Dönüş: { yeni }. */
   async _nonce({ nonce, simdi, ttlMs }) {

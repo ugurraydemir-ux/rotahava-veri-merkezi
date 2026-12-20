@@ -24,6 +24,11 @@ export async function uyeKodu(gizli, cihazAnahtari) {
   return (await hmacHex(gizli, cihazAnahtari.toLowerCase())).slice(0, 16);
 }
 
+/** Açık anahtar (imzalı istemci) üye kodu: aynı 16 hex biçimi, sunucu gizlisiyle bağlı (dışarıdan hesaplanamaz). */
+export async function acikUyeKodu(gizli, acik) {
+  return (await hmacHex(gizli, `acik|${acik}`)).slice(0, 16);
+}
+
 /** Günlük değişen IP özeti; yalnızca KV'de, 24 saat ömürle tutulur. */
 export async function ipOzeti(gizli, ip, gun) {
   return (await hmacHex(gizli, `ip|${gun}|${ip}`)).slice(0, 20);

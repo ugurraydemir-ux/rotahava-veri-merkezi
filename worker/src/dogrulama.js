@@ -52,6 +52,15 @@ export function cihazAnahtariDenetle(x) {
   return x.toLowerCase();
 }
 
+// İmzalı (açık anahtarlı) isteklerde cihaz_anahtari gönderilmez; kimliği işleyici çözer.
+const istegeBagliCihaz = (x) => (x === undefined ? null : cihazAnahtariDenetle(x));
+
+/** POST /v1/anahtar-tasi: { cihaz_anahtari } (eski anahtar, bir kez) */
+export function tasiDogrula(g) {
+  anahtarlariDenetle(g, ["cihaz_anahtari"], "istek");
+  return { cihazAnahtari: cihazAnahtariDenetle(g.cihaz_anahtari) };
+}
+
 function base64Coz(s) {
   const ikili = atob(s);
   const b = new Uint8Array(ikili.length);
@@ -102,7 +111,7 @@ export function koyKaydiDogrula(g, simdi = new Date()) {
   const enGec = `${ileri.getUTCFullYear()}-${String(ileri.getUTCMonth() + 1).padStart(2, "0")}`;
   if (g.tarih < "2000-01" || g.tarih > enGec) hata("tarih geçersiz.");
 
-  const cihazAnahtari = cihazAnahtariDenetle(g.cihaz_anahtari);
+  const cihazAnahtari = istegeBagliCihaz(g.cihaz_anahtari);
 
   anahtarlariDenetle(g.riza, RIZA_ALANLARI, "riza");
   const r = g.riza;
@@ -144,7 +153,7 @@ export function koyKaydiDogrula(g, simdi = new Date()) {
 /** POST /v1/sil */
 export function silDogrula(g) {
   anahtarlariDenetle(g, ["cihaz_anahtari"], "istek");
-  return { cihazAnahtari: cihazAnahtariDenetle(g.cihaz_anahtari) };
+  return { cihazAnahtari: istegeBagliCihaz(g.cihaz_anahtari) };
 }
 
 const kayitIdDenetle = (x) => {
@@ -166,5 +175,5 @@ export function bildirDogrula(g) {
 /** POST /v1/kayit-sil ve POST /v1/faydali: { kayit_id, cihaz_anahtari } */
 export function kayitVeCihazDogrula(g) {
   anahtarlariDenetle(g, ["kayit_id", "cihaz_anahtari"], "istek");
-  return { kayit_id: kayitIdDenetle(g.kayit_id), cihazAnahtari: cihazAnahtariDenetle(g.cihaz_anahtari) };
+  return { kayit_id: kayitIdDenetle(g.kayit_id), cihazAnahtari: istegeBagliCihaz(g.cihaz_anahtari) };
 }
