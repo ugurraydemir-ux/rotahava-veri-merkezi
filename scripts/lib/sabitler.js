@@ -26,6 +26,8 @@ export const SINIR = {
   bildirUyeGunluk: 20, // üye kodu başına günlük bildirim
   faydaliUyeGunluk: 100,
   toplamGunluk: 500, // tüm üyeler: günlük yeni kayıt (kötüye kullanım sigortası)
+  dakikaOkuma: 100, // IP özeti başına dakikalık okuma (kayan pencere, DO belleği)
+  dakikaYazma: 20, // IP özeti başına dakikalık yazma
   yoneticiHataIpGunluk: 10, // yanlış yönetici anahtarı denemesi (IP özeti başına)
 };
 

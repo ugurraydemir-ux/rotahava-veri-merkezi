@@ -7,6 +7,7 @@
 //   temizlik          son sayaç temizliği günü
 
 import { MAX_KAYIT } from "../../scripts/lib/sabitler.js";
+import { IstekHatasi } from "./dogrulama.js";
 
 const yanit = (veri, durum = 200) =>
   new Response(JSON.stringify(veri), { status: durum, headers: { "Content-Type": "application/json" } });
@@ -17,10 +18,30 @@ export class VeriDeposu {
     this.aisOnbellek = new Map(); // AIS yanıt önbelleği (yalnız bellekte)
     this.owDk = 0;
     this.owSayac = 0;
+    this.hiz = new Map(); // dakikalık kayan pencere sayaçları (yalnız bellekte)
+    this.sonNonceTemizlik = 0;
+  }
+
+  /** İki kovalı kayan pencere (60 sn). Sınırdaysa false; reddedilen istek sayılmaz. */
+  hizUygun({ anahtar, limit, simdi }) {
+    const dk = Math.floor(simdi / 60000);
+    let k = this.hiz.get(anahtar);
+    if (!k || k.dk < dk - 1) k = { dk, n: 0, onceki: 0 };
+    else if (k.dk === dk - 1) k = { dk, n: 0, onceki: k.n };
+    const tahmin = k.onceki * (1 - (simdi % 60000) / 60000) + k.n;
+    if (tahmin >= limit) {
+      this.hiz.set(anahtar, k);
+      return false;
+    }
+    k.n++;
+    this.hiz.set(anahtar, k);
+    if (this.hiz.size > 20000) for (const [a, v] of this.hiz) if (v.dk < dk - 1) this.hiz.delete(a);
+    return true;
   }
 
   async fetch(istek) {
-    const { islem, ...a } = await istek.json();
+    const { islem, _hiz, ...a } = await istek.json();
+    if (_hiz && !this.hizUygun(_hiz)) return yanit({ _hizAsildi: true });
     const ad = `_${islem}`;
     if (typeof islem !== "string" || !Object.hasOwn(VeriDeposu.prototype, ad) || typeof this[ad] !== "function")
       return yanit({ hata: "bilinmeyen işlem" }, 400);
@@ -169,6 +190,22 @@ export class VeriDeposu {
     return { ok: true };
   }
 
+  // ---------- imzalı istek: nonce tekrarı ----------
+  /** Nonce ilk kez görülüyorsa kaydeder (ttlMs). Dönüş: { yeni }. */
+  async _nonce({ nonce, simdi, ttlMs }) {
+    const a = `n:${nonce}`;
+    const bitis = await this.storage.get(a);
+    if (bitis && bitis > simdi) return { yeni: false };
+    await this.storage.put(a, simdi + ttlMs);
+    if (simdi - this.sonNonceTemizlik > ttlMs) {
+      this.sonNonceTemizlik = simdi;
+      const m = await this.storage.list({ prefix: "n:" });
+      const sil = [...m].filter(([, t]) => t <= simdi).map(([k]) => k);
+      for (let i = 0; i < sil.length; i += 128) await this.storage.delete(sil.slice(i, i + 128));
+    }
+    return { yeni: true };
+  }
+
   // ---------- hız sınırı ----------
   /** Sayacı artırmadan okur. */
   async _sinirOku({ gun, anahtar }) {
@@ -192,11 +229,17 @@ export class VeriDeposu {
 }
 
 /** Worker tarafı: DO'ya JSON-RPC çağrısı. */
-export function depoIstemcisi(env) {
+// hiz: { anahtar, limit } verilirse yalnız İLK çağrıda DO içinde dakikalık sınır denetlenir (ek DO isteği yok).
+export function depoIstemcisi(env, hiz = null) {
   const stub = env.DEPO.get(env.DEPO.idFromName("ana"));
+  let bekleyen = hiz;
   return async (islem, args = {}) => {
-    const y = await stub.fetch("https://depo/rpc", { method: "POST", body: JSON.stringify({ islem, ...args }) });
+    const ek = bekleyen ? { _hiz: { ...bekleyen, simdi: Date.now() } } : {};
+    bekleyen = null;
+    const y = await stub.fetch("https://depo/rpc", { method: "POST", body: JSON.stringify({ islem, ...args, ...ek }) });
     if (!y.ok) throw new Error(`depo ${islem} -> ${y.status}`);
-    return y.json();
+    const j = await y.json();
+    if (j && j._hizAsildi) throw new IstekHatasi(429, "Çok fazla istek. Lütfen biraz bekleyin.", { "Retry-After": "60" });
+    return j;
   };
 }

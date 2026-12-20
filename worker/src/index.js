@@ -15,6 +15,7 @@ import {
   mmsiDogrula, metinVeya, ornekGemiler, ornekIz, SAGLAYICILAR, saglayiciAdi, AIS_MAX_GEMI,
 } from "./ais.js";
 import { KaynakYokHatasi } from "./openwaters.js";
+import { imzaDenetle, NONCE_TTL_MS } from "./imza.js";
 import { fotoSorunu } from "../../scripts/lib/gorsel.js";
 import {
   icKayitOlustur, dosyaKaydi, apiKaydi, kayitYolu, kayitDosyasiDogrula,
@@ -112,6 +113,47 @@ async function hizDenetle(istek, env) {
     return; // sınır hizmeti yanıt vermezse günlük DO sayaçları yine korur
   }
   if (!sonuc.success) throw new IstekHatasi(429, "Çok fazla istek. Lütfen biraz bekleyin.", { "Retry-After": "60" });
+}
+
+/** Dakikalık kayan pencere sınırı ile DO istemcisi (sayaç ilk DO çağrısında denetlenir). */
+async function sinirliDepo(istek, env) {
+  const yazma = istek.method === "POST";
+  return depoIstemcisi(env, {
+    anahtar: `${yazma ? "w" : "r"}:${await ipAnahtari(env, istek)}`,
+    limit: yazma ? SINIR.dakikaYazma : SINIR.dakikaOkuma,
+  });
+}
+
+// ---------- İmzalı yazma istekleri (docs/imza.md) ----------
+// IMZA_ZORUNLU != "true": yalnız günlüğe yazılır (eski APK'lar çalışır). "true": imzasız/geçersiz → 401.
+async function imzaAsamasi(istek, env, depo, kutu) {
+  const beyan = Number(istek.headers.get("Content-Length") || 0);
+  if (beyan > MAX_GOVDE_BAYT) hata(413, "İstek çok büyük.");
+  const bayt = new Uint8Array(await istek.arrayBuffer());
+  if (bayt.byteLength > MAX_GOVDE_BAYT) hata(413, "İstek çok büyük.");
+  let cihaz = null;
+  try {
+    const g = JSON.parse(new TextDecoder().decode(bayt));
+    if (typeof g?.cihaz_anahtari === "string" && /^[0-9a-fA-F]{64}$/.test(g.cihaz_anahtari)) cihaz = g.cihaz_anahtari.toLowerCase();
+  } catch {
+    /* bozuk JSON: işleyici 400 döndürür */
+  }
+  const h = istek.headers;
+  const simdi = Date.now();
+  let s = await imzaDenetle({
+    yontem: istek.method, yol: new URL(istek.url).pathname,
+    zaman: h.get("X-RH-Zaman"), nonce: h.get("X-RH-Nonce"), imza: h.get("X-RH-Imza"),
+    govdeBayt: bayt, cihazAnahtari: cihaz, simdi,
+  });
+  if (s.durum === "gecerli" && !(await depo("nonce", { nonce: s.nonce, simdi, ttlMs: NONCE_TTL_MS })).yeni)
+    s = { durum: "gecersiz", neden: "nonce_tekrar" };
+  kutu.imza = s.neden ? `${s.durum}:${s.neden}` : s.durum;
+  console.log("imza:", kutu.imza);
+  if (String(env.IMZA_ZORUNLU).toLowerCase() === "true") {
+    if (s.durum === "gecersiz") throw new IstekHatasi(401, "İstek imzası geçersiz.", undefined, { kod: "imza_gecersiz", neden: s.neden });
+    if (s.durum === "yok" && cihaz) throw new IstekHatasi(401, "İstek imzası gerekli. Lütfen uygulamayı güncelleyin.", undefined, { kod: "imza_gerekli" });
+  }
+  return new Request(istek.url, { method: istek.method, headers: istek.headers, body: bayt });
 }
 
 async function ipAnahtari(env, istek) {
@@ -561,7 +603,7 @@ const YONETIM = {
   "POST /v1/yonetim/ice-aktar": yIceAktar,
 };
 
-async function yonlendir(istek, env, ctx) {
+async function yonlendir(istek, env, ctx, kutu = {}) {
   const { pathname } = new URL(istek.url);
   if (istek.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   if (pathname === "/v1/saglik") {
@@ -573,7 +615,7 @@ async function yonlendir(istek, env, ctx) {
     if (istek.method !== "GET") return hataYaniti(405, "Bu yöntem desteklenmiyor.");
     ortamiDenetle(env);
     await hizDenetle(istek, env);
-    return (aisM[1] === "gemi" ? aisGemi : aisIz)(istek, env, depoIstemcisi(env), aisM[2]);
+    return (aisM[1] === "gemi" ? aisGemi : aisIz)(istek, env, await sinirliDepo(istek, env), aisM[2]);
   }
   const anahtar = `${istek.method} ${pathname}`;
   let isleyici = YOLLAR[anahtar];
@@ -588,18 +630,23 @@ async function yonlendir(istek, env, ctx) {
   }
   ortamiDenetle(env);
   await hizDenetle(istek, env);
-  return isleyici(istek, env, depoIstemcisi(env), ctx);
+  const depo = YONETIM[anahtar] ? depoIstemcisi(env) : await sinirliDepo(istek, env);
+  if (istek.method === "POST" && YOLLAR[anahtar]) istek = await imzaAsamasi(istek, env, depo, kutu);
+  return isleyici(istek, env, depo, ctx);
 }
 
 export default {
   async fetch(istek, env, ctx) {
-    return sertlestir(await isle(istek, env, ctx), istek, env);
+    const kutu = {};
+    const y = sertlestir(await isle(istek, env, ctx, kutu), istek, env);
+    if (kutu.imza) y.headers.set("X-RH-Imza-Durum", kutu.imza);
+    return y;
   },
 };
 
-async function isle(istek, env, ctx) {
+async function isle(istek, env, ctx, kutu) {
     try {
-      return await yonlendir(istek, env, ctx);
+      return await yonlendir(istek, env, ctx, kutu);
     } catch (e) {
       if (e instanceof IstekHatasi) return hataYaniti(e.durum, e.message, e.basliklar, e.ekVeri);
       // Günlüğe kişisel veri yazılmaz: yalnızca hata türü / GitHub durum kodu.
