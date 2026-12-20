@@ -151,6 +151,11 @@ async function imzaAsamasi(istek, env, depo, kutu) {
     s = { durum: "gecersiz", neden: "nonce_tekrar" };
   kutu.imza = s.neden ? `${s.durum}:${s.neden}` : s.durum;
   console.log("imza:", kutu.imza);
+  try {
+    await depo("imzaSay", { gun: gunDamgasi(), anahtar: `${kutu.imza}|${yol}` });
+  } catch {
+    /* istatistik yazılamazsa istek yine işlenir */
+  }
   const zorunlu = String(env.IMZA_ZORUNLU).toLowerCase() === "true";
   const gecersiz = () => new IstekHatasi(401, "İstek imzası geçersiz.", undefined, { kod: "imza_gecersiz", neden: s.neden });
   const gerekli = () => new IstekHatasi(401, "İstek imzası gerekli. Lütfen uygulamayı güncelleyin.", undefined, { kod: "imza_gerekli" });
@@ -195,6 +200,7 @@ async function anahtarTasi(istek, env, depo) {
   const eski = await uyeKodu(env.HMAC_SECRET, cihazAnahtari);
   const r = await depo("anahtarTasi", { eski, yeni });
   if (r.durum === "baska") hata(409, "Bu cihaz anahtarı başka bir imza anahtarına taşınmış.");
+  await depo("imzaSay", { gun: gunDamgasi(), anahtar: r.zaten ? "tasima_tekrar" : "tasima_ok" });
   await onbellekSil(istek);
   return json({ durum: "tasindi", adet: r.adet });
 }
@@ -644,6 +650,7 @@ const YONETIM = {
   "POST /v1/yonetim/geri-yukle": yGeriYukle,
   "POST /v1/yonetim/sil": ySil,
   "GET /v1/yonetim/gizliler": yGizliler,
+  "GET /v1/yonetim/imza-durumu": async (_i, _e, depo) => json(await depo("imzaIstatistik", {})),
   "POST /v1/yonetim/ice-aktar": yIceAktar,
 };
 

@@ -90,3 +90,16 @@ test("dakikalık kayan pencere: okuma sınırı aşılınca 429, başka IP etkil
   assert.equal(kodlar.at(-1), 429);
   assert.equal((await duz("/v1/kayitlar", undefined, { ip: "198.51.100.30" })).durum, 200);
 });
+
+test("imza istatistiği: yalnız yönetici; sayaçlar ve taşıma sayısı", async () => {
+  await imzali("/v1/faydali", kimlikli);
+  await duz("/v1/faydali", { ...kimlikli, cihaz_anahtari: CIHAZ });
+  await imzali("/v1/anahtar-tasi", { cihaz_anahtari: CIHAZ2 });
+  assert.equal((await duz("/v1/yonetim/imza-durumu")).durum, 401);
+  const y = await worker.fetch(istek("/v1/yonetim/imza-durumu", undefined, { basliklar: { Authorization: `Bearer ${env.ADMIN_TOKEN}` } }), env, {});
+  const v = await y.json();
+  assert.equal(v.tasima, 1);
+  const s = Object.entries(v.sayaclar).map(([k, n]) => `${k.slice(11)}=${n}`).sort();
+  assert.deepEqual(s, ["gecerli|/v1/anahtar-tasi=1", "gecerli|/v1/faydali=1", "tasima_ok=1", "yok|/v1/faydali=1"]);
+  assert.ok(!JSON.stringify(v).includes(CIHAZ2));
+});

@@ -28,7 +28,7 @@ AIS_HARIC_KAYNAKLAR = "aisstream"
 # Mobil uygulama Origin göndermez, etkilenmez. Web sürümü yayınlanırsa adresini buraya ekleyin.
 IZINLI_KOKENLER = ""
 # İmzalı yazma istekleri (docs/imza.md). "false": yalnız günlük; "true": imzasız/geçersiz yazma → 401.
-IMZA_ZORUNLU = "false"
+IMZA_ZORUNLU = "true"
 
 # Eski hız sınırı deposu (v1). v2'de kullanılmıyor; geri dönüş için duruyor.
 [[kv_namespaces]]

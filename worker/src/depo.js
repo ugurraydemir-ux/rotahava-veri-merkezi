@@ -214,6 +214,26 @@ export class VeriDeposu {
     return { durum: "tasindi", adet };
   }
 
+  // ---------- imza istatistiği (kişisel veri yok: yalnız durum|uç sayaçları, 7 gün) ----------
+  async _imzaSay({ gun, anahtar }) {
+    const a = `i:${gun}:${anahtar}`;
+    await this.storage.put(a, ((await this.storage.get(a)) ?? 0) + 1);
+    if (this.imzaGun !== gun) {
+      this.imzaGun = gun;
+      const sinir = new Date(Date.UTC(+gun.slice(0, 4), +gun.slice(4, 6) - 1, +gun.slice(6, 8)) - 7 * 864e5)
+        .toISOString().slice(0, 10).replace(/-/g, "");
+      const eski = [...(await this.storage.list({ prefix: "i:" })).keys()].filter((k) => k.slice(2, 10) < sinir);
+      for (let i = 0; i < eski.length; i += 128) await this.storage.delete(eski.slice(i, i + 128));
+    }
+    return { ok: true };
+  }
+
+  async _imzaIstatistik() {
+    const tasima = (await this.storage.list({ prefix: "t:" })).size;
+    const sayaclar = Object.fromEntries(await this.storage.list({ prefix: "i:" }));
+    return { tasima, sayaclar };
+  }
+
   // ---------- imzalı istek: nonce tekrarı ----------
   /** Nonce ilk kez görülüyorsa kaydeder (ttlMs). Dönüş: { yeni }. */
   async _nonce({ nonce, simdi, ttlMs }) {
