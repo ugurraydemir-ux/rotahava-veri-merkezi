@@ -1,5 +1,6 @@
 // Testler için ortak yardımcılar: sahte görseller, sahte Durable Object, sahte GitHub, sahte AI.
 import { VeriDeposu } from "../src/depo.js";
+import { KonumDeposu } from "../src/konum.js";
 
 export const CIHAZ = "a".repeat(32) + "0123456789abcdef0123456789abcdef";
 export const CIHAZ2 = "b".repeat(64);
@@ -70,8 +71,15 @@ export function iyiGovde(ek = {}) {
 export function sahteDepolama() {
   const m = new Map();
   const kopya = (v) => (v === undefined ? undefined : structuredClone(v));
+  let alarm = null;
   return {
     m,
+    async getAlarm() {
+      return alarm;
+    },
+    async setAlarm(t) {
+      alarm = t;
+    },
     async get(a) {
       return kopya(m.get(a));
     },
@@ -87,11 +95,12 @@ export function sahteDepolama() {
   };
 }
 
-export function sahteDO() {
+export function sahteDO(Sinif = VeriDeposu) {
   const depolama = sahteDepolama();
-  const nesne = new VeriDeposu({ storage: depolama });
+  const nesne = new Sinif({ storage: depolama });
   return {
     depolama,
+    nesne,
     baglanti: {
       idFromName: () => "ana",
       get: () => ({ fetch: (url, init) => nesne.fetch(new Request(url, init)) }),
@@ -198,6 +207,7 @@ export function sahteGitHub(durum = {}) {
 
 export function ortam(ek = {}) {
   const dobj = sahteDO();
+  const konum = sahteDO(KonumDeposu);
   return {
     AI: sahteAI(),
     GITHUB_TOKEN: "test-token",
@@ -207,6 +217,8 @@ export function ortam(ek = {}) {
     YAYIN_REPO: YAYIN_DEPO,
     DEPO: dobj.baglanti,
     _depolama: dobj.depolama,
+    KONUM: konum.baglanti,
+    _konum: konum,
     ...ek,
   };
 }

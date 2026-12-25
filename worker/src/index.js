@@ -16,6 +16,7 @@ import {
 } from "./ais.js";
 import { KaynakYokHatasi } from "./openwaters.js";
 import { imzaDenetle, NONCE_TTL_MS } from "./imza.js";
+import { konumIsle, KonumDeposu } from "./konum.js";
 import { fotoSorunu } from "../../scripts/lib/gorsel.js";
 import {
   icKayitOlustur, dosyaKaydi, apiKaydi, kayitYolu, kayitDosyasiDogrula,
@@ -24,12 +25,12 @@ import {
   MAX_GOVDE_BAYT, SINIR, ETIKET, GIZLEME_ESIGI, KAYIT_ID_RE, UYE_KODU_RE, MAX_LISTE,
 } from "../../scripts/lib/sabitler.js";
 
-export { VeriDeposu };
+export { VeriDeposu, KonumDeposu };
 
 // CORS: yalnız izinli kökenler (yerel geliştirme + IZINLI_KOKENLER). Mobil uygulama Origin göndermez.
 const CORS = {
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-RH-Zaman, X-RH-Nonce, X-RH-Imza, X-RH-Acik",
   "Access-Control-Max-Age": "86400",
 };
 
@@ -102,8 +103,8 @@ async function sinirUygula(depo, sayaclar) {
     });
 }
 
-async function hizDenetle(istek, env) {
-  const b = istek.method === "POST" ? env.YAZMA_HIZ : env.OKUMA_HIZ;
+async function hizDenetle(istek, env, sinir) {
+  const b = sinir ?? (istek.method === "POST" ? env.YAZMA_HIZ : env.OKUMA_HIZ);
   if (!b || typeof b.limit !== "function") return;
   let sonuc;
   try {
@@ -652,6 +653,8 @@ const YONETIM = {
   "GET /v1/yonetim/gizliler": yGizliler,
   "GET /v1/yonetim/imza-durumu": async (_i, _e, depo) => json(await depo("imzaIstatistik", {})),
   "POST /v1/yonetim/ice-aktar": yIceAktar,
+  "GET /v1/yonetim/konum-bildirimleri": async (_i, env) =>
+    json(await (await env.KONUM.get(env.KONUM.idFromName("ana")).fetch("https://konum/rpc", { method: "POST", body: '{"islem":"bildirimler"}' })).json()),
 };
 
 async function yonlendir(istek, env, ctx, kutu = {}) {
@@ -667,6 +670,12 @@ async function yonlendir(istek, env, ctx, kutu = {}) {
     ortamiDenetle(env);
     await hizDenetle(istek, env);
     return (aisM[1] === "gemi" ? aisGemi : aisIz)(istek, env, await sinirliDepo(istek, env), aisM[2]);
+  }
+  if (/^\/v1\/konum(-sil|-liste|-bildir)?$/.test(pathname)) {
+    if (istek.method !== "POST") return hataYaniti(405, "Bu yöntem desteklenmiyor.");
+    // Marina Wi-Fi'sindeki birçok tekne aynı IP'den gelir: okuma sınırı (dakikada 300) uygulanır.
+    await hizDenetle(istek, env, env.OKUMA_HIZ);
+    return konumIsle(istek, env, pathname, json);
   }
   const anahtar = `${istek.method} ${pathname}`;
   let isleyici = YOLLAR[anahtar];
