@@ -1,6 +1,6 @@
 // Üye konum paylaşımı (isteğe bağlı, açık rızalı). Yalnız SON konum tutulur; geçmiş/iz tutulmaz.
 // Kimlik: imzalı istekteki açık anahtardan türetilen ayrı bir takma kimlik (koy kayıtlarındaki "Üye #…" ile eşlenemez).
-// Kayıt; kapatınca hemen, paylaşım süresi dolunca ya da en geç 24 saatte (alarm ile) silinir.
+// Kayıt; kapatınca hemen, süre dolunca ya da 2 saat güncellenmeyince (haritadan kalkınca) alarm ile silinir; azami 24 saat.
 import { IstekHatasi } from "./dogrulama.js";
 import { imzaDenetle } from "./imza.js";
 import { metinDenetle, KESIN_RET } from "./moderasyon.js";
@@ -192,7 +192,7 @@ export class KonumDeposu {
     const simdi = Date.now(), sil = [];
     let kalan = 0;
     for (const [a, v] of await this.storage.list()) {
-      const bitti = a.startsWith("p:") ? v.bitis <= simdi || simdi - v.zaman >= TTL_MS
+      const bitti = a.startsWith("p:") ? v.bitis <= simdi || simdi - v.zaman > GORUNUR_MS
         : a.startsWith("y:") ? v <= simdi
         : a.startsWith("x:") ? simdi - v > 10 * 60e3
         : a.startsWith("r:") ? v.every((x) => simdi - x.t >= BILDIRIM_OMUR_MS) : false;
