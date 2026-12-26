@@ -4,10 +4,14 @@
 import { IstekHatasi } from "./dogrulama.js";
 import { imzaDenetle } from "./imza.js";
 import { metinDenetle, KESIN_RET } from "./moderasyon.js";
+import { ipOzeti, gunDamgasi } from "./kimlik.js";
 
 export const RIZA_SURUM = "konum-paylasimi-v2";
 export const TTL_MS = 24 * 3600e3, GORUNUR_MS = 2 * 3600e3;
 export const BILDIRIM_ESIGI = 3, YASAK_MS = 7 * 24 * 3600e3, BILDIRIM_OMUR_MS = 30 * 24 * 3600e3;
+/** Aynı ağdan (IP özeti) günde en çok bu kadar yeni paylaşım: sahte teknelerle liste doldurulamasın. Marina ağı için geniş. */
+export const YENI_IP_GUNLUK = 60;
+const IP_OMUR_MS = 24 * 3600e3;
 const MAX_LISTE = 300, MAX_GIZLE = 200, MAX_GOVDE = 16 * 1024;
 const UID_RE = /^[0-9a-f]{16}$/;
 export const NEDENLER = ["name", "spam", "harass", "other"];
@@ -83,6 +87,7 @@ export async function konumIsle(istek, env, yol, json) {
     if (!y.ok) throw new Error(`konum ${islem} -> ${y.status}`);
     return y.json();
   };
+  const ip = await ipOzeti(env.HMAC_SECRET, istek.headers.get("CF-Connecting-IP") || "yerel", gunDamgasi());
   // Tekrar oynatma: imzanın zamanı kayıttakinden eskiyse yazma/silme yok sayılır (ek nonce yazması gerekmez).
   const z = Number(h.get("X-RH-Zaman"));
 
@@ -94,11 +99,11 @@ export async function konumIsle(istek, env, yol, json) {
   if (yol === "/v1/konum-bildir") {
     if (typeof g.uye !== "string" || !UID_RE.test(g.uye) || g.uye === ben) hata(400, "Üye geçersiz.");
     if (!NEDENLER.includes(g.neden)) hata(400, "Neden geçersiz.");
-    await depo("bildir", { uye: g.uye, neden: g.neden });
+    await depo("bildir", { uye: g.uye, neden: g.neden, ip });
     return json({ durum: "alindi" });
   }
   const k = konumDogrula(g, simdi);
-  let r = await depo("yaz", { k, z });
+  let r = await depo("yaz", { k, z, ip });
   if (r.adDenetle) {
     let uygun = false;
     try {
@@ -109,8 +114,9 @@ export async function konumIsle(istek, env, yol, json) {
       hata(503, "Takma ad şu an denetlenemedi. Biraz sonra yeniden denenecek.");
     }
     if (!uygun) hata(400, "Takma ad uygun değil.", { kod: "ad_uygunsuz" });
-    r = await depo("yaz", { k, z, adOnayli: true });
+    r = await depo("yaz", { k, z, ip, adOnayli: true });
   }
+  if (r.dolu) hata(429, "Bu ağdan bugün çok fazla yeni paylaşım açıldı. Lütfen yarın tekrar deneyin.");
   if (r.yasak) hata(403, "Paylaşımınız, üye bildirimleri nedeniyle geçici olarak kapatıldı.", { kod: "yasakli", bitis: r.yasak });
   return json({ durum: "paylasildi", ben, bitis: k.bitis });
 }
@@ -132,14 +138,20 @@ export class KonumDeposu {
     if ((await this.storage.getAlarm()) === null) await this.storage.setAlarm(simdi + 15 * 60e3);
   }
 
-  async yaz({ ben, simdi, k, z, adOnayli }) {
+  async yaz({ ben, simdi, k, z, ip, adOnayli }) {
     const yasak = await this.storage.get(`y:${ben}`);
     if (yasak > simdi) return { yasak };
     const eski = await this.storage.get(`p:${ben}`);
     if (eski && z <= eski.z) return { ok: true };
     const silme = await this.storage.get(`x:${ben}`); // kapatmadan önce imzalanmış geç kalan istek konumu geri getirmesin
     if (silme && z <= silme) return { ok: true };
+    let ag = null;
+    if (!eski) {
+      ag = (await this.storage.get(`n:${ip}`)) ?? { t: simdi, u: [] };
+      if (!ag.u.includes(ben) && ag.u.length >= YENI_IP_GUNLUK) return { dolu: true };
+    }
     if (!adOnayli && eski?.ad !== k.ad) return { adDenetle: true };
+    if (ag && !ag.u.includes(ben)) await this.storage.put(`n:${ip}`, { ...ag, u: [...ag.u, ben] });
     await this.storage.put(`p:${ben}`, { ...k, z, zaman: simdi });
     await this.alarmKur(simdi);
     return { ok: true };
@@ -166,10 +178,13 @@ export class KonumDeposu {
     return { uyeler: out.slice(0, MAX_LISTE) };
   }
 
-  /** Farklı üç üyenin bildirimi paylaşımı 7 gün kapatır; konum hemen silinir. */
-  async bildir({ ben, simdi, uye, neden }) {
-    const l = ((await this.storage.get(`r:${uye}`)) ?? []).filter((x) => simdi - x.t < BILDIRIM_OMUR_MS && x.b !== ben);
-    l.push({ b: ben, n: neden, t: simdi });
+  /**
+   * Farklı üç üyenin bildirimi paylaşımı 7 gün kapatır; konum hemen silinir. Aynı ağdan aynı gün gelen bildirimler
+   * bir sayılır: tek kişi üç anahtar üretip bir üyeyi susturamaz. Ağ özeti 24 saatte silinir (bkz. alarm).
+   */
+  async bildir({ ben, simdi, uye, neden, ip }) {
+    const l = ((await this.storage.get(`r:${uye}`)) ?? []).filter((x) => simdi - x.t < BILDIRIM_OMUR_MS && x.b !== ben && !(ip && x.i === ip));
+    l.push({ b: ben, n: neden, t: simdi, i: ip });
     await this.storage.put(`r:${uye}`, l);
     if (l.length >= BILDIRIM_ESIGI) {
       await this.storage.put(`y:${uye}`, simdi + YASAK_MS);
@@ -192,9 +207,12 @@ export class KonumDeposu {
     const simdi = Date.now(), sil = [];
     let kalan = 0;
     for (const [a, v] of await this.storage.list()) {
+      if (a.startsWith("r:") && v.some((x) => x.i && simdi - x.t >= IP_OMUR_MS))
+        await this.storage.put(a, v.map((x) => (simdi - x.t >= IP_OMUR_MS ? { b: x.b, n: x.n, t: x.t } : x)));
       const bitti = a.startsWith("p:") ? v.bitis <= simdi || simdi - v.zaman > GORUNUR_MS
         : a.startsWith("y:") ? v <= simdi
         : a.startsWith("x:") ? simdi - v > 10 * 60e3
+        : a.startsWith("n:") ? simdi - v.t >= IP_OMUR_MS
         : a.startsWith("r:") ? v.every((x) => simdi - x.t >= BILDIRIM_OMUR_MS) : false;
       if (bitti) sil.push(a);
       else kalan++;

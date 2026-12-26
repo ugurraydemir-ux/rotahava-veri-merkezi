@@ -3,17 +3,18 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
 import { imzala, imzaMetni, govdeOzeti, b64url, acikAnahtar } from "../src/imza.js";
-import { takmaAd, RIZA_SURUM, TTL_MS } from "../src/konum.js";
+import { takmaAd, RIZA_SURUM, TTL_MS, YENI_IP_GUNLUK } from "../src/konum.js";
 import { ortam, istek, sahteAI } from "./yardimci.js";
 
 let env;
 beforeEach(() => { env = ortam(); });
 const A = "1".repeat(64), B = "2".repeat(64), C = "3".repeat(64), D = "4".repeat(64);
 let sayac = 0;
-async function gonder(yol, govde, tohum = A, zaman = Date.now() + sayac++) {
+async function gonder(yol, govde, tohum = A, zaman = Date.now() + sayac++, ip = undefined) {
   const m = JSON.stringify(govde), nonce = b64url(crypto.getRandomValues(new Uint8Array(16)));
   const imza = await imzala(tohum, imzaMetni("POST", yol, String(zaman), nonce, await govdeOzeti(new TextEncoder().encode(m))));
   const y = await worker.fetch(istek(yol, m, {
+    ip,
     basliklar: { "X-RH-Zaman": String(zaman), "X-RH-Nonce": nonce, "X-RH-Imza": imza, "X-RH-Acik": await acikAnahtar(tohum) },
   }), env, { waitUntil() {} });
   return { durum: y.status, veri: await y.json() };
@@ -78,7 +79,7 @@ test("kapatınca hemen silinir; kapatmadan önce imzalanmış geç istek konumu 
 
 test("üç ayrı üyenin bildirimi paylaşımı kapatır; aynı kişinin tekrarı sayılmaz, kendini bildiremez", async () => {
   const a = (await paylas(A)).veri.ben;
-  const bil = (t, uye = a) => gonder("/v1/konum-bildir", { uye, neden: "harass" }, t);
+  const bil = (t, uye = a) => gonder("/v1/konum-bildir", { uye, neden: "harass" }, t, undefined, `198.51.100.${t[0]}`);
   assert.equal((await bil(A)).durum, 400);
   for (const t of [B, B, C]) assert.equal((await bil(t)).durum, 200);
   assert.equal((await liste(B)).length, 1);
@@ -86,6 +87,27 @@ test("üç ayrı üyenin bildirimi paylaşımı kapatır; aynı kişinin tekrar�
   assert.deepEqual(await liste(B), []);
   const r = await paylas(A);
   assert.deepEqual([r.durum, r.veri.kod], [403, "yasakli"]);
+});
+
+test("tek ağdan üretilen anahtarlar bir üyeyi susturamaz; ağ özeti açık adres değildir ve 24 saatte silinir", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const a = (await paylas(A)).veri.ben;
+  for (const x of [B, C, D, "5".repeat(64)]) await gonder("/v1/konum-bildir", { uye: a, neden: "spam" }, x, undefined, "203.0.113.77");
+  assert.equal((await liste(B)).length, 1);
+  const hepsi = () => JSON.stringify([...env._konum.depolama.m]);
+  assert.ok(!hepsi().includes("203.0.113"));
+  t.mock.timers.tick(TTL_MS + 1000);
+  await env._konum.nesne.alarm();
+  const kalan = env._konum.depolama.m.get(`r:${a}`);
+  assert.ok(kalan.length === 1 && kalan.every((x) => !x.i));
+});
+
+test("aynı ağdan günde sınırlı yeni paylaşım: liste sahte teknelerle doldurulamaz, var olan paylaşım sürer", async () => {
+  const tohum = (i) => (i + 16).toString(16).padStart(64, "0");
+  for (let i = 0; i < YENI_IP_GUNLUK; i++) assert.equal((await paylas(tohum(i))).durum, 200);
+  assert.equal((await paylas(tohum(YENI_IP_GUNLUK))).durum, 429);
+  assert.equal((await paylas(tohum(0), { lat: 37 })).durum, 200, "var olan güncellenir");
+  assert.equal((await gonder("/v1/konum", konum(), tohum(YENI_IP_GUNLUK), undefined, "203.0.113.9")).durum, 200, "başka ağ etkilenmez");
 });
 
 test("süre: 2 saatten eski görünmez; alarm bitenleri ve 24 saati geçenleri siler", async (t) => {

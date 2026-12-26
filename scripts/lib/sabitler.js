@@ -20,6 +20,8 @@ export const SINIR = {
   ipGunluk: 30, // IP özeti başına günlük gönderi
   silIpGunluk: 5,
   bildirIpGunluk: 20,
+  anindaIpGunluk: 3, // tek bildirimle anında gizletme (kişisel veri), IP özeti başına
+  anindaToplamGunluk: 40,
   faydaliIpGunluk: 100,
   kayitSilIpGunluk: 50,
   aisIpGunluk: 3000, // AIS ekranı ~10 sn'de bir yeniler: ~8 saatlik kullanım

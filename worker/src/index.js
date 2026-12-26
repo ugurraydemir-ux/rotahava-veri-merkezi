@@ -367,8 +367,12 @@ async function bildir(istek, env, depo) {
   await sinirUygula(depo, [[`bildir:${ipH}`, SINIR.bildirIpGunluk], ...(kod ? [[`bu:${kod}`, SINIR.bildirUyeGunluk]] : [])]);
   // Farklı bildiren: hem üye kodu hem (günlük) IP özeti farklı olmalı; tek IP'den çok cihaz anahtarı sayılmaz.
   const bildiren = { u: kod, i: ipH };
+  // Kişisel veri bildirimi kaydı hemen gizler; bir kişi bununla arşivi boşaltamasın: sınırdan sonrası olağan eşiğe girer.
+  const aninda = b.neden === "kisisel_veri" && (await depo("sinir", {
+    gun: gunDamgasi(), sayaclar: [[`ani:${ipH}`, SINIR.anindaIpGunluk], ["ani:toplam", SINIR.anindaToplamGunluk]],
+  })).ok;
   const r = await depo("bildir", {
-    id: b.kayit_id, bildiren, esik: GIZLEME_ESIGI, aninda: b.neden === "kisisel_veri",
+    id: b.kayit_id, bildiren, esik: GIZLEME_ESIGI, aninda,
   });
   if (r.durum === "yok") hata(404, "Kayıt bulunamadı.");
   let gizlemeHatasi = false;
