@@ -549,17 +549,40 @@ async function aisAra(istek, env, depo) {
   return json({ surum: 1, kaynak: veri.kaynak, atiflar: veri.atiflar, sonuclar: veri.sonuclar });
 }
 
+// ---------- Mağaza inceleme kodu ----------
+// Google/Apple inceleme ekibi ücretli bölümleri ödemeden görebilsin diye (Play Console "Oturum açma bilgileri").
+// Kod yalnız Cloudflare gizlisinde (INCELEME_KODU) durur; gizli silinince uç nokta kapanır (404).
+export const INCELEME_GUN = 30;
+async function inceleme(istek, env, depo) {
+  const beklenen = env.INCELEME_KODU || "";
+  if (beklenen.length < 16) hata(404, "Bulunamadı.");
+  const g = await govdeOku(istek);
+  const kod = typeof g?.kod === "string" ? g.kod.trim() : "";
+  if (!kod || kod.length > 64) hata(400, "Kod geçersiz.");
+  const gun = gunDamgasi();
+  const sayac = `ik:${await ipAnahtari(env, istek)}`;
+  if ((await depo("sinirOku", { gun, anahtar: sayac })).sayi >= SINIR.incelemeHataIpGunluk) hata(429, "Çok fazla hatalı deneme.");
+  if (!(await esitMi(beklenen, kod))) {
+    await sinirUygula(depo, [[sayac, SINIR.incelemeHataIpGunluk]]);
+    hata(403, "Kod geçersiz.");
+  }
+  return json({ gecerli: true, katman: "premium", bitis: new Date(Date.now() + INCELEME_GUN * 864e5).toISOString() });
+}
+
 // ---------- Yönetici uç noktaları (Authorization: Bearer <ADMIN_TOKEN>) ----------
 // Karşılaştırma iki SHA-256 özeti üzerinde sabit sürede yapılır (uzunluk da sızmaz).
 const ozet = async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+async function esitMi(x, y) {
+  const [a, b] = await Promise.all([ozet(x), ozet(y)]);
+  let fark = 0;
+  for (let i = 0; i < a.length; i++) fark |= a[i] ^ b[i];
+  return fark === 0;
+}
 export async function yoneticiMi(istek, env) {
   const beklenen = env.ADMIN_TOKEN || "";
   const baslik = istek.headers.get("Authorization") || "";
   if (beklenen.length < 32 || !/^Bearer\s+/i.test(baslik)) return false;
-  const [a, b] = await Promise.all([ozet(beklenen), ozet(baslik.replace(/^Bearer\s+/i, ""))]);
-  let fark = 0;
-  for (let i = 0; i < a.length; i++) fark |= a[i] ^ b[i];
-  return fark === 0;
+  return esitMi(beklenen, baslik.replace(/^Bearer\s+/i, ""));
 }
 
 /** Yanlış anahtar denemeleri IP özeti başına günde SINIR.yoneticiHataIpGunluk ile sınırlı. */
@@ -648,6 +671,7 @@ const YOLLAR = {
   "POST /v1/bildir": bildir,
   "POST /v1/faydali": faydali,
   "POST /v1/anahtar-tasi": anahtarTasi,
+  "POST /v1/inceleme": inceleme,
   "GET /v1/ais": ais,
   "GET /v1/ais/ara": aisAra,
 };

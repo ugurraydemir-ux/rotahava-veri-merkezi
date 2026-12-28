@@ -1,5 +1,5 @@
 # RotaHava Veri Merkezi — Cloudflare Worker ayarları
-# Gizli bilgiler (GITHUB_TOKEN, HMAC_SECRET, ADMIN_TOKEN) bu dosyaya YAZILMAZ;
+# Gizli bilgiler (GITHUB_TOKEN, HMAC_SECRET, ADMIN_TOKEN, INCELEME_KODU) bu dosyaya YAZILMAZ;
 # `npx wrangler secret put ...` komutuyla Cloudflare'e kaydedilir. Bkz. KURULUM.md
 name = "rotahava-veri-merkezi"
 main = "src/index.js"

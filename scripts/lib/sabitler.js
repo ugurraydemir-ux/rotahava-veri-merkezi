@@ -31,6 +31,7 @@ export const SINIR = {
   dakikaOkuma: 100, // IP özeti başına dakikalık okuma (kayan pencere, DO belleği)
   dakikaYazma: 20, // IP özeti başına dakikalık yazma
   tasiIpGunluk: 10, // anahtar taşıma (IP özeti başına)
+  incelemeHataIpGunluk: 20, // yanlış mağaza inceleme kodu denemesi (IP özeti başına)
   yoneticiHataIpGunluk: 10, // yanlış yönetici anahtarı denemesi (IP özeti başına)
 };
 
