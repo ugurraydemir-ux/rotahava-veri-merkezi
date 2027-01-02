@@ -61,7 +61,7 @@ export function tasiDogrula(g) {
   return { cihazAnahtari: cihazAnahtariDenetle(g.cihaz_anahtari) };
 }
 
-function base64Coz(s) {
+export function base64Coz(s) {
   const ikili = atob(s);
   const b = new Uint8Array(ikili.length);
   for (let i = 0; i < ikili.length; i++) b[i] = ikili.charCodeAt(i);

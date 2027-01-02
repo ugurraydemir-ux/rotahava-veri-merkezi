@@ -699,7 +699,7 @@ async function yonlendir(istek, env, ctx, kutu = {}) {
     await hizDenetle(istek, env);
     return (aisM[1] === "gemi" ? aisGemi : aisIz)(istek, env, await sinirliDepo(istek, env), aisM[2]);
   }
-  if (/^\/v1\/konum(-sil|-liste|-bildir)?$/.test(pathname)) {
+  if (/^\/v1\/(konum(-sil|-liste|-bildir)?|grup-(kur|katil|ayril|cikar|resim|resim-yukle))$/.test(pathname)) {
     if (istek.method !== "POST") return hataYaniti(405, "Bu yöntem desteklenmiyor.");
     // Marina Wi-Fi'sindeki birçok tekne aynı IP'den gelir: okuma sınırı (dakikada 300) uygulanır.
     await hizDenetle(istek, env, env.OKUMA_HIZ);

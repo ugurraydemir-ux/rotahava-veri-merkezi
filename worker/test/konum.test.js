@@ -3,8 +3,8 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
 import { imzala, imzaMetni, govdeOzeti, b64url, acikAnahtar } from "../src/imza.js";
-import { takmaAd, RIZA_SURUM, TTL_MS, YENI_IP_GUNLUK } from "../src/konum.js";
-import { ortam, istek, sahteAI } from "./yardimci.js";
+import { takmaAd, grupKodu, RIZA_GRUP, GRUP_IP_GUNLUK, GRUP_YANLIS_GUNLUK, RIZA_SURUM, TTL_MS, YENI_IP_GUNLUK } from "../src/konum.js";
+import { ortam, istek, sahteAI, jpegTemiz, jpegExif, b64 } from "./yardimci.js";
 
 let env;
 beforeEach(() => { env = ortam(); });
@@ -123,4 +123,96 @@ test("süre: 2 saatten eski görünmez; alarm bitenleri ve 24 saati geçenleri s
   t.mock.timers.tick(TTL_MS);
   await env._konum.nesne.alarm();
   assert.equal(env._konum.depolama.m.size, 0);
+});
+
+// ---------- Gruplar ----------
+const E = "6".repeat(64);
+const kur = (t, ek = {}) => gonder("/v1/grup-kur", { ad: "Bodrum Yarışı", gun: 3, takma: "Kurucu", ...ek }, t);
+const katil = (t, kod, takma = "Üye", ip) => gonder("/v1/grup-katil", { kod, takma }, t, undefined, ip);
+const durum = async (t) => (await gonder("/v1/konum-liste", {}, t)).veri;
+
+test("grup: kod okunaklı; kodla katılan üyeler birbirini görür, grup dışı görmez; herkese açık paylaşım etkilenmez", async () => {
+  for (let i = 0; i < 50; i++) assert.match(grupKodu(), /^[A-HJKMNP-Z2-9]{8}$/);
+  const g = (await kur(A)).veri.grup;
+  assert.deepEqual([g.ad, g.kurucu, g.uyeler.length, g.uyeler[0].ad], ["Bodrum Yarışı", true, 1, "Kurucu"]);
+  const b = await katil(B, `${g.kod.slice(0, 4).toLowerCase()}-${g.kod.slice(4)}`, "Lodos");
+  assert.deepEqual([b.durum, b.veri.grup.kurucu, b.veri.grup.uyeler.length], [200, false, 2]);
+  assert.equal((await paylas(A, { riza: RIZA_GRUP })).durum, 200);
+  assert.equal((await paylas(D, { ad: "Herkese" })).durum, 200);
+  assert.deepEqual((await durum(B)).uyeler.map((u) => [u.ad, u.grup]), [["Mavi Yolcu", true], ["Herkese", undefined]]);
+  const c = await durum(C);
+  assert.deepEqual([c.uyeler.map((u) => u.ad), c.grup], [["Herkese"], null]);
+  assert.deepEqual((await durum(B)).grup.uyeler.map((u) => u.ad), ["Mavi Yolcu", "Lodos"], "paylaşımdaki yeni takma ad gruba yansır");
+});
+
+test("grup: üye değilse gruba paylaşamaz; ayrılınca ve çıkarılınca konumu hemen silinir, çıkarılan geri giremez", async () => {
+  assert.equal((await paylas(B, { riza: RIZA_GRUP })).veri.kod, "grup_yok");
+  const g = (await kur(A)).veri.grup;
+  for (const [t, ad] of [[B, "Lodos"], [C, "Poyraz"]]) { await katil(t, g.kod, ad); await paylas(t, { riza: RIZA_GRUP, ad }); }
+  const u = (await durum(A)).grup.uyeler, c = u.find((x) => x.ad === "Poyraz").uye;
+  assert.equal((await gonder("/v1/grup-ayril", {}, B)).veri.grup, null);
+  assert.deepEqual((await durum(A)).uyeler.map((x) => x.ad), ["Poyraz"]);
+  assert.equal((await gonder("/v1/grup-cikar", { uye: c }, B)).veri.kod, "grup_yok", "yalnız kurucu çıkarır");
+  assert.equal((await gonder("/v1/grup-cikar", { uye: c }, A)).veri.grup.uyeler.length, 1);
+  assert.deepEqual((await durum(A)).uyeler, []);
+  assert.equal((await katil(C, g.kod)).veri.kod, "grup_yok");
+  assert.equal((await katil(B, g.kod)).durum, 200, "kendi ayrılan dönebilir");
+});
+
+test("grup: kurucu kapatınca herkes için biter; tek anda tek grup; süre dolunca kayıt kalmaz", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const g = (await kur(A)).veri.grup;
+  await katil(B, g.kod, "Lodos");
+  await paylas(B, { riza: RIZA_GRUP, ad: "Lodos" });
+  assert.equal((await kur(B)).veri.kod, "grupta");
+  await gonder("/v1/grup-ayril", {}, A);
+  const b = await durum(B);
+  assert.deepEqual([b.grup, (await durum(A)).uyeler], [null, []]);
+  assert.equal((await paylas(B, { riza: RIZA_GRUP })).veri.kod, "grup_yok");
+  const y = (await kur(B, { gun: 1 })).veri.grup;
+  await katil(C, y.kod);
+  t.mock.timers.tick(24 * 3600e3 + 1000);
+  assert.equal((await durum(C)).grup, null);
+  assert.equal((await katil(D, y.kod)).veri.kod, "grup_yok");
+  t.mock.timers.tick(24 * 3600e3 + 1000);
+  await env._konum.nesne.alarm();
+  assert.equal(env._konum.depolama.m.size, 0);
+});
+
+test("grup: uygunsuz ad, geçersiz süre ve kod; yanlış kod denemesi ve grup kurma sınırlı", async () => {
+  assert.equal((await kur(A, { gun: 90 })).durum, 400);
+  assert.equal((await kur(A, { ad: "www.x.com" })).veri.kod, "ad_uygunsuz");
+  env.AI = sahteAI({ metin: '{"uygun": false, "neden": "hakaret"}' });
+  assert.equal((await kur(A)).veri.kod, "ad_uygunsuz");
+  env.AI = sahteAI();
+  assert.equal((await katil(A, "O0I1")).veri.kod, "grup_yok");
+  for (let i = 0; i < GRUP_YANLIS_GUNLUK; i++) assert.equal((await katil(E, "ABCDEFGH")).veri.kod, "grup_yok");
+  assert.equal((await katil(E, "ABCDEFGH")).veri.kod, "grup_sinir");
+  const tohum = (i) => (i + 16).toString(16).padStart(64, "0");
+  for (let i = 0; i < GRUP_IP_GUNLUK; i++) assert.equal((await kur(tohum(i))).durum, 200);
+  assert.equal((await kur(tohum(GRUP_IP_GUNLUK))).veri.kod, "grup_sinir");
+  assert.equal((await worker.fetch(istek("/v1/grup-kur", { ad: "x" }), env, {})).status, 401);
+});
+
+test("grup resmi: yalnız kurucu yükler, yalnız üyeler görür; üst verili/uygunsuz resim reddedilir; grupla birlikte silinir", async () => {
+  const g = (await kur(A)).veri.grup, resim = b64(jpegTemiz());
+  await katil(B, g.kod, "Lodos");
+  const yukle = (t, x) => gonder("/v1/grup-resim-yukle", { b64: x }, t);
+  assert.equal((await yukle(B, resim)).veri.kod, "grup_yok");
+  assert.ok((await yukle(A, b64(jpegExif()))).durum >= 400);
+  assert.equal((await yukle(A, b64(new Uint8Array(49 * 1024)))).durum, 413);
+  env.AI = sahteAI({ gorsel: '{"uygun": false, "neden": "ciplaklik"}' });
+  assert.equal((await yukle(A, resim)).veri.kod, "resim_uygunsuz");
+  env.AI = sahteAI({ gorsel: new Error("yok") });
+  assert.equal((await yukle(A, resim)).durum, 503);
+  env.AI = sahteAI();
+  const r = await yukle(A, resim);
+  assert.ok(r.veri.grup.resim > 0);
+  const gor = async (t) => (await gonder("/v1/grup-resim", {}, t)).veri.b64;
+  assert.deepEqual([await gor(B), await gor(C)], [resim, null]);
+  assert.equal((await yukle(A, null)).veri.grup.resim, null);
+  assert.equal(await gor(B), null);
+  await yukle(A, resim);
+  await gonder("/v1/grup-ayril", {}, A);
+  assert.ok(![...env._konum.depolama.m.keys()].some((k) => /^[fgu]:/.test(k)));
 });
